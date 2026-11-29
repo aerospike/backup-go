@@ -52,6 +52,38 @@ func NewS3(client S3API, bucket, backupID string, opts ...Option) (*Streamer, er
 	return newStreamer(&s3Store{client: client, bucket: bucket}, backupID, opts...)
 }
 
+// limitedS3 bounds the requests sent to S3 at once. A slot is held for the
+// request alone: a listing page is handed over and a download body is read
+// once the slot is given back, so a caller slow to consume them never holds up
+// a request of another part of the run, and the bodies being read are not
+// bounded by it.
+type limitedS3 struct {
+	api   S3API
+	limit *limiter
+}
+
+// ListObjectsV2 requests one page of a listing.
+func (c *limitedS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options),
+) (*s3.ListObjectsV2Output, error) {
+	if err := c.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer c.limit.release()
+
+	return c.api.ListObjectsV2(ctx, in, opts...)
+}
+
+// GetObject requests one object, and returns once its body starts.
+func (c *limitedS3) GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options),
+) (*s3.GetObjectOutput, error) {
+	if err := c.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer c.limit.release()
+
+	return c.api.GetObject(ctx, in, opts...)
+}
+
 // s3Store reads a backup out of an S3 bucket, where a path is an object key and
 // a directory is a common prefix.
 type s3Store struct {
@@ -109,6 +141,20 @@ func (s *s3Store) listLevel(ctx context.Context, dir string, fn func(levelEntry)
 	}
 
 	return nil
+}
+
+// limited returns the bucket, sending no more requests at once than limit lets
+// it.
+func (s *s3Store) limited(limit *limiter) store {
+	return &s3Store{client: &limitedS3{api: s.client, limit: limit}, bucket: s.bucket}
+}
+
+// listPaths pages through everything below dir. A listing describes every
+// object with its size anyway, so it is listFiles.
+func (s *s3Store) listPaths(ctx context.Context, dir string, fn func(string) error) error {
+	return s.listFiles(ctx, dir, func(f file) error {
+		return fn(f.Path)
+	})
 }
 
 // listFiles pages through everything below dir. Pages are handed over as they

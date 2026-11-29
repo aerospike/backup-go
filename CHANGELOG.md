@@ -84,6 +84,19 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `streamers.RoundUnknown`, told from the `num_incr_records` of its manifest.
   `models.ManifestReport.UnrecordedRecords` counts the records of the segments no manifest
   names, which a restore does not apply. (BKRS-569)
+- `pkg/server/segvalidator.SegValidator.Progress` reports how far a validation run is, as a
+  `models.ValidationProgress` safe to read from another goroutine while `Validate` runs: the
+  segments checked out of the segments to check, the directories counted out of the directories
+  to count, a percentage for each, and `Pct`, the progress of the run, which reaches 100 only
+  once the run is over. Until every segment is named, a full run takes the segments to check
+  from the count, or from the estimate of the streamer while it counts or when the count failed,
+  and sets `SegmentsToCheckEstimated`. A `SegValidator` runs one `Validate` at a time.
+  (BKRS-573)
+- `streamers.Stats` reports the count of the segments a backup holds: `Named`,
+  `SegmentsCounted`, `SegmentsEstimate`, `DirectoriesToCount`, `DirectoriesCounted`, `CountDone`
+  and `CountErr`, which is `streamers.ErrNotCounted` for a run that ended before it counted.
+  `models.UnknownTotalSegments` is the `TotalSegments` of a run that could not count them.
+  (BKRS-573)
 
 ### Changed
 
@@ -131,6 +144,30 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   keep `-` (`job-id`, `backup-id`, `backup-rps`, ...). A server that still sends the old names
   is no longer supported. The fields of `ResponseBackupState` and `ResponseRestoreState` are
   unchanged. (BKRS-598)
+- `streamers.WithConcurrency` bounds the requests a whole validation run starts against the
+  storage, the listings counting the backup included, for both `streamers.NewS3` and
+  `streamers.NewLocal`; before, every part of a run had a limit of its own. The body of a
+  manifest is read outside of the limit, and `OpenSegment` downloads are not limited.
+  (BKRS-573)
+- An implementation of `segvalidator.Streamer` counts the segments the backup holds and
+  reports them in `Stats`; the count of one that does not is taken as not done, with
+  `streamers.ErrNotCounted`, and the report gives `TotalSegments` as
+  `models.UnknownTotalSegments` with a warning. `Streamer.Stats` is safe to read while a run
+  goes on, and a
+  `streamers.Streamer` clears it when a run starts, so one streamer can serve several runs
+  without their numbers adding up. (BKRS-573)
+- `streamers.Streamer.StreamSample` and `StreamAll` count the segments the backup holds while
+  they name segments: a sample now lists every data directory of the streams a restore reads,
+  so its listing grows with the backup, while it still downloads only the manifests it samples
+  from. Both close `out` once the last segment is sent and return once the count is done too.
+  A run that fails before it counts reports the failure in `Stats.CountErr`. (BKRS-573)
+- In a full `pkg/server/segvalidator` run, `models.ValidationReport.TotalSegments` is the
+  number of segments the storage holds, where it was the number of segments the run named. A
+  run checks the segments the manifests record, so `CheckedSegments` exceeds it by
+  `Manifests.MissingSegments` when segments are missing, and it is
+  `models.UnknownTotalSegments` when the count failed. A full run looks for the segments no
+  manifest names in what the count listed, so it lists every data directory once, unless the
+  count gave up on a stream or the stream falls back to its data directories. (BKRS-573)
 
 ### Removed
 
@@ -165,6 +202,13 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   fails with `ErrCorruptData` if the state has no saved partition filters, a partition range
   outside `[0, 4096)` or an invalid counter. At most 512 MiB of a state file is read.
   (BKRS-524)
+- A sampled `pkg/server/segvalidator` run reported the size of the sample as
+  `models.ValidationReport.TotalSegments`, so it always equaled `CheckedSegments`. It now
+  reports the number of segments the data directories of the streams a restore reads hold,
+  counted alongside the check, and `CheckedSegments` stays the size of the sample. A check that
+  finishes first waits for the count and logs that it does. A count the storage refuses does
+  not fail the run: `TotalSegments` is then `models.UnknownTotalSegments` and a warning is
+  logged. (BKRS-573)
 
 ## [0.13.0] - 2026-11-03
 

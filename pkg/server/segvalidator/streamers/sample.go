@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -46,26 +47,53 @@ const goldenRatio = 0x9E37_79B9_7F4A_7C15
 // of them is asked for its share of n, and what one of them cannot give is
 // asked of the next.
 //
+// While the sample is drawn, the segments the backup holds are counted, see
+// count.go. out is closed as soon as the sample is sent, and StreamSample
+// returns once the count is done too, reporting it in Stats.SegmentsCounted.
+//
 // As in StreamAll, the commit record is read first and decides whether the
 // change stream is part of the backup.
 func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment) error {
-	defer close(out)
+	s.stats.reset()
+
+	closeOut := sync.OnceFunc(func() { close(out) })
+	defer closeOut()
+
+	// A run that ends before counting leaves the count over, and failed.
+	defer s.stats.countDone.Store(true)
 
 	if n <= 0 {
+		s.stats.named.Store(true)
+		s.stats.countFailed(ErrNotCounted)
+
 		return nil
 	}
 
 	units, _, err := s.restoredUnits(ctx)
 	if err != nil {
+		s.stats.countFailed(err)
+
 		return err
 	}
 
 	// A backup of a namespace that held no records has no unit to draw from,
-	// and a sample of nothing is nothing rather than a share of it.
+	// and a sample of nothing is nothing rather than a share of it. Neither
+	// has it anything to count.
 	if len(units) == 0 {
+		s.stats.named.Store(true)
+
 		return nil
 	}
 
+	counts := newUnitCounts(units, false)
+
+	return s.nameAndCount(ctx, units, counts, true, closeOut, func(ctx context.Context) error {
+		return s.sample(ctx, units, n, out)
+	})
+}
+
+// sample sends n segments picked at random out of units to out.
+func (s *Streamer) sample(ctx context.Context, units []unit, n int, out chan<- Segment) error {
 	// The units are visited in a random order, so that a sample smaller than
 	// the backup is not always drawn from the same corner of it, and the
 	// widest of them is visited last, because it is the one able to make up

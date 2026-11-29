@@ -44,6 +44,21 @@ func NewLocal(root, backupID string, opts ...Option) (*Streamer, error) {
 type localStore struct {
 	// root is the directory holding the backup directories.
 	root string
+	// limit bounds the directory reads and opens running at once, or is nil
+	// for none. A slot is held for the read alone, never while a caller is
+	// handed what it read.
+	limit *limiter
+}
+
+// dirBatchSize is the number of entries a directory is read at a time when
+// the order of its entries does not matter, which bounds what a directory of
+// any size costs in memory.
+const dirBatchSize = 1024
+
+// limited returns the directory, reading no more directories and opening no
+// more files at once than limit lets it.
+func (l *localStore) limited(limit *limiter) store {
+	return &localStore{root: l.root, limit: limit}
 }
 
 // listLevel walks one directory, without descending into the directories it
@@ -54,7 +69,7 @@ func (l *localStore) listLevel(ctx context.Context, dir string, fn func(levelEnt
 		return err
 	}
 
-	entries, err := os.ReadDir(full)
+	entries, err := l.readDir(ctx, full)
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -89,44 +104,56 @@ func (l *localStore) listLevel(ctx context.Context, dir string, fn func(levelEnt
 	return nil
 }
 
-// listFiles walks everything below dir, handing over one file at a time.
+// listFiles walks everything below dir, handing over one file at a time, in
+// the lexical order of their paths, which is what keeps a seeded sample drawn
+// from a directory repeatable.
 func (l *localStore) listFiles(ctx context.Context, dir string, fn func(file) error) error {
+	return l.walk(ctx, dir, true, func(p string, entry fs.DirEntry) error {
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("%w: stat %s: %w", errclass.ErrStorage, p, err)
+		}
+
+		return fn(file{Path: p, Size: info.Size()})
+	})
+}
+
+// listPaths walks everything below dir, handing over one path at a time in the
+// order the directories hold them.
+//
+// Unlike listFiles it reads nothing about a file but its name, and it reads a
+// directory a batch of entries at a time, so a directory holding all the
+// segments of a node costs neither a stat per segment nor the whole of its
+// listing in memory.
+func (l *localStore) listPaths(ctx context.Context, dir string, fn func(string) error) error {
+	return l.walk(ctx, dir, false, func(p string, _ fs.DirEntry) error {
+		return fn(p)
+	})
+}
+
+// walk hands over dir, when it is a file, or every file below it, by its
+// storage path and with its entry. A directory is read whole and sorted when
+// sorted is set, and a batch at a time otherwise.
+//
+// It walks the tree itself rather than through filepath.WalkDir, so that a slot
+// of the limit is held while a directory is read and not while its files are
+// handed over, and it builds the storage path of a file as it goes rather than
+// out of its file path.
+func (l *localStore) walk(ctx context.Context, dir string, sorted bool,
+	fn func(p string, entry fs.DirEntry) error,
+) error {
 	full, err := l.resolve(dir)
 	if err != nil {
 		return err
 	}
 
-	err = filepath.WalkDir(full, func(p string, d fs.DirEntry, err error) error {
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return filepath.SkipAll
-		case err != nil:
-			return err
-		}
+	w := walker{local: l, sorted: sorted, fn: fn}
 
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		if d.IsDir() {
-			return nil
-		}
-
-		info, err := d.Info()
-		if err != nil {
-			return fmt.Errorf("%w: stat %s: %w", errclass.ErrStorage, p, err)
-		}
-
-		if err := fn(file{Path: l.storagePath(p), Size: info.Size()}); err != nil {
-			if errors.Is(err, errStopListing) {
-				return filepath.SkipAll
-			}
-
-			return err
-		}
-
+	err = w.root(ctx, full, dir)
+	if errors.Is(err, errStopListing) {
 		return nil
-	})
+	}
+
 	if err != nil {
 		return fmt.Errorf("%w: walk %s: %w", errclass.ErrStorage, dir, err)
 	}
@@ -134,14 +161,149 @@ func (l *localStore) listFiles(ctx context.Context, dir string, fn func(file) er
 	return nil
 }
 
+// walker walks a directory tree of a localStore, handing every file over to
+// fn by its storage path.
+type walker struct {
+	local *localStore
+	// sorted reads a directory whole and sorted, rather than a batch at a
+	// time.
+	sorted bool
+	fn     func(p string, entry fs.DirEntry) error
+}
+
+// root hands over the file at full, whose storage path is p, or every file
+// below it. A root that does not exist holds nothing.
+func (w *walker) root(ctx context.Context, full, p string) error {
+	info, err := os.Lstat(full)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return w.fn(p, fs.FileInfoToDirEntry(info))
+	}
+
+	return w.dir(ctx, full, p)
+}
+
+// dir hands over every file below the directory at full, whose storage path
+// is p. A directory that went missing by the time the walk got to it holds
+// nothing, and the directories next to it are walked all the same.
+func (w *walker) dir(ctx context.Context, full, p string) error {
+	if w.sorted {
+		entries, err := w.local.readDir(ctx, full)
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		}
+
+		return w.entries(ctx, full, p, entries)
+	}
+
+	d, err := w.local.openDir(ctx, full)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+
+	defer d.Close()
+
+	for {
+		entries, readErr := w.local.readDirBatch(ctx, d)
+
+		if err := w.entries(ctx, full, p, entries); err != nil {
+			return err
+		}
+
+		switch {
+		case errors.Is(readErr, io.EOF):
+			return nil
+		case readErr != nil:
+			return readErr
+		}
+	}
+}
+
+// entries hands over the files among entries, the entries of the directory at
+// full whose storage path is p, and walks the directories among them.
+func (w *walker) entries(ctx context.Context, full, p string, entries []fs.DirEntry) error {
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		childFull := filepath.Join(full, entry.Name())
+		childPath := path.Join(p, entry.Name())
+
+		var err error
+		if entry.IsDir() {
+			err = w.dir(ctx, childFull, childPath)
+		} else {
+			err = w.fn(childPath, entry)
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// readDir reads one directory whole, sorted by name, holding a slot of the
+// limit while it does.
+func (l *localStore) readDir(ctx context.Context, dir string) ([]fs.DirEntry, error) {
+	if err := l.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer l.limit.release()
+
+	return os.ReadDir(dir)
+}
+
+// openDir opens a directory, holding a slot of the limit while it does.
+func (l *localStore) openDir(ctx context.Context, dir string) (*os.File, error) {
+	if err := l.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer l.limit.release()
+
+	return os.Open(dir)
+}
+
+// readDirBatch reads the next batch of entries of a directory, holding a slot
+// of the limit while it does.
+func (l *localStore) readDirBatch(ctx context.Context, d *os.File) ([]fs.DirEntry, error) {
+	if err := l.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer l.limit.release()
+
+	return d.ReadDir(dirBatchSize)
+}
+
 // open reads one file of the backup.
-func (l *localStore) open(_ context.Context, storagePath string) (io.ReadCloser, error) {
+func (l *localStore) open(ctx context.Context, storagePath string) (io.ReadCloser, error) {
 	full, err := l.resolve(storagePath)
 	if err != nil {
 		return nil, err
 	}
 
+	if err := l.limit.acquire(ctx); err != nil {
+		return nil, err
+	}
+
 	f, err := os.Open(full)
+
+	l.limit.release()
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -162,15 +324,4 @@ func (l *localStore) resolve(storagePath string) (string, error) {
 	}
 
 	return filepath.Join(l.root, local), nil
-}
-
-// storagePath turns a file path back into the path the rest of the package
-// works with.
-func (l *localStore) storagePath(p string) string {
-	rel, err := filepath.Rel(l.root, p)
-	if err != nil {
-		return filepath.ToSlash(p)
-	}
-
-	return filepath.ToSlash(rel)
 }

@@ -17,6 +17,10 @@ package models
 // UnknownRecordIndex marks an issue that does not point at a single record.
 const UnknownRecordIndex = -1
 
+// UnknownTotalSegments is the TotalSegments of a run that could not count the
+// segments the backup holds.
+const UnknownTotalSegments = -1
+
 // ValidationReport is the outcome of a validation run. The segments it checked
 // were parsed record by record, and the manifests it checked were compared
 // against the storage, so a report without issues says both that the data reads
@@ -40,9 +44,12 @@ type ValidationReport struct {
 	// backup-ids list, so for any other backup each of them is also a
 	// manifest problem. Only a run over every segment determines them.
 	EmptyNamespaces []string
-	// TotalSegments is the number of segments the run was given to check. A
-	// sampled run never enumerates the backup, so this is the size of the
-	// sample and not the size of the backup.
+	// TotalSegments is the number of segments the data directories of the
+	// streams a restore reads hold, counted alongside the check, or
+	// UnknownTotalSegments when the count failed or the streamer did not
+	// count. A run checks segments the manifests record, so it checks
+	// segments this does not count when the storage lost some of them:
+	// Manifests.MissingSegments of them.
 	TotalSegments int64
 	// CheckedSegments is the number of segments actually parsed.
 	CheckedSegments int64
@@ -213,4 +220,45 @@ type CommitReport struct {
 	// ChangeStreamSkipped tells that the change stream of the backup was not
 	// validated, because a restore of a fuzzy backup never reads it.
 	ChangeStreamSkipped bool
+}
+
+// ValidationProgress is how far a validation run is, as SegValidator.Progress
+// reports it while the run goes on.
+//
+// A run does two things at the same time: it checks segments, and it counts
+// the segments the backup holds by listing its data directories. Both have a
+// percentage, and Pct, the smaller of them, is the progress of the run.
+type ValidationProgress struct {
+	// CheckedSegments is the number of segments checked so far.
+	CheckedSegments int64
+	// SegmentsToCheck is the number of segments the run is going to check, or
+	// zero while it is not known. It is exact once every segment is named.
+	// Until then a sampled run takes it from its sample size, and a run over
+	// every segment from the count, or from the estimate of the count while it
+	// goes on or when it failed, which SegmentsToCheckEstimated tells.
+	SegmentsToCheck int64
+	// SegmentsToCheckEstimated tells that SegmentsToCheck, and so CheckedPct,
+	// is an estimate.
+	SegmentsToCheckEstimated bool
+	// CheckedPct is CheckedSegments as a percentage of SegmentsToCheck, from 0
+	// to 100. It is zero while SegmentsToCheck is not known.
+	CheckedPct float64
+	// SegmentsCounted is the number of segments the backup holds counted so
+	// far. It is the total once CountDone is set, unless the count failed.
+	SegmentsCounted int64
+	// DirectoriesToCount is the number of data directories the count lists,
+	// or zero until the shape of the backup is known.
+	DirectoriesToCount int64
+	// DirectoriesCounted is the number of them listed so far.
+	DirectoriesCounted int64
+	// CountedPct is DirectoriesCounted as a percentage of DirectoriesToCount,
+	// from 0 to 100, and 100 once CountDone is set. Directories differ in
+	// size, so it may advance unevenly.
+	CountedPct float64
+	// CountDone tells that the count is over. A count that failed is over too:
+	// the report then gives TotalSegments as UnknownTotalSegments.
+	CountDone bool
+	// Pct is the progress of the run, from 0 to 100: the smaller of
+	// CheckedPct and CountedPct, since the run is over once both are.
+	Pct float64
 }

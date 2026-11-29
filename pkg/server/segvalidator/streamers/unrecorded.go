@@ -95,18 +95,39 @@ func (r *recorded) of(dir string) recordedDir {
 
 // streamUnrecorded sends the segments of a unit that no manifest named.
 //
-// The data directories are listed, which downloads nothing, and their segments
-// are counted per directory. A directory holding no more than its manifests
-// recorded is left alone; that is the answer for a backup that is in order, and
-// it costs one listing and no memory.
-func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, rec *recorded, out chan<- Segment) error {
+// The segments of the data directories are counted per directory, which the
+// count of the backup running alongside has done already: what it found is
+// used, and the directories are listed here only when it gave up on the unit.
+// A directory holding no more than its manifests recorded is left alone; that
+// is the answer for a backup that is in order, and it costs no listing of its
+// own and no memory.
+func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, uc *unitCount, rec *recorded,
+	out chan<- Segment,
+) error {
+	counted, ok, err := uc.wait(ctx)
+	if err != nil {
+		return err
+	}
+
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.options.concurrency)
 
-	for _, partition := range u.partitions {
-		g.Go(func() error {
-			return s.countPartition(gctx, u, partition, rec, out)
-		})
+	if ok {
+		for dir, count := range counted {
+			if count <= rec.of(dir).segments {
+				continue
+			}
+
+			g.Go(func() error {
+				return s.sendUnrecorded(gctx, u, dir, rec, nil, out)
+			})
+		}
+	} else {
+		for _, partition := range u.partitions {
+			g.Go(func() error {
+				return s.reconcilePartition(gctx, u, partition, rec, out)
+			})
+		}
 	}
 
 	// The segments of the data directory itself were named while the
@@ -120,23 +141,14 @@ func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, rec *recorded,
 	return g.Wait()
 }
 
-// countPartition counts what one partition holds and reconciles the
+// reconcilePartition counts what one partition holds and reconciles the
 // directories holding more than their manifests recorded.
-func (s *Streamer) countPartition(ctx context.Context, u *unit, partition string, rec *recorded,
+func (s *Streamer) reconcilePartition(ctx context.Context, u *unit, partition string, rec *recorded,
 	out chan<- Segment,
 ) error {
-	dir := u.partition(partition)
-	listed := make(map[string]int)
-
-	err := s.store.listFiles(ctx, dir, func(f file) error {
-		if isSegment(f.Path) {
-			listed[path.Dir(f.Path)]++
-		}
-
-		return nil
-	})
+	_, listed, err := s.segmentsByDir(ctx, u, partition, true)
 	if err != nil {
-		return fmt.Errorf("list segments of %s: %w", dir, err)
+		return fmt.Errorf("list segments of %s: %w", u.partition(partition), err)
 	}
 
 	for found, count := range listed {

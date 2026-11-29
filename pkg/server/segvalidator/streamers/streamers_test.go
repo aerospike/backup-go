@@ -245,6 +245,29 @@ type countingStore struct {
 	listedFiles atomic.Int64
 	opened      atomic.Int64
 	openedPaths sync.Map
+
+	mu sync.Mutex
+	// order is every directory whose files were listed, in the order the
+	// listings started.
+	order []string
+}
+
+// recordListing notes that the files of dir are listed.
+func (c *countingStore) recordListing(dir string) {
+	c.listedFiles.Add(1)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.order = append(c.order, dir)
+}
+
+// listings returns every directory whose files were listed, in order.
+func (c *countingStore) listings() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return slices.Clone(c.order)
 }
 
 func (c *countingStore) listLevel(ctx context.Context, dir string, fn func(levelEntry) error) error {
@@ -254,9 +277,15 @@ func (c *countingStore) listLevel(ctx context.Context, dir string, fn func(level
 }
 
 func (c *countingStore) listFiles(ctx context.Context, dir string, fn func(file) error) error {
-	c.listedFiles.Add(1)
+	c.recordListing(dir)
 
 	return c.store.listFiles(ctx, dir, fn)
+}
+
+func (c *countingStore) listPaths(ctx context.Context, dir string, fn func(string) error) error {
+	c.recordListing(dir)
+
+	return c.store.listPaths(ctx, dir, fn)
 }
 
 func (c *countingStore) open(ctx context.Context, storagePath string) (io.ReadCloser, error) {

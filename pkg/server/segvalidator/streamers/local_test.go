@@ -15,15 +15,26 @@
 package streamers
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const (
+	// fileBody is what a file a test writes holds; only its presence matters.
+	fileBody     = "x"
+	msgPathsSeen = "paths seen"
+	notADir      = "notadir"
+)
+
+var errCallerFailed = errors.New("caller failed")
 
 func TestNewLocalValidation(t *testing.T) {
 	t.Parallel()
@@ -147,13 +158,13 @@ func TestLocalStore_DirectoryThatIsAFile(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, "notadir"), []byte("x"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, notADir), []byte(fileBody), 0o600))
 
 	st := &localStore{root: root}
 
 	// A path that exists but is not a directory is a failure, unlike a
 	// directory that is simply not there.
-	require.Error(t, st.listLevel(t.Context(), "notadir", func(levelEntry) error { return nil }),
+	require.Error(t, st.listLevel(t.Context(), notADir, func(levelEntry) error { return nil }),
 		"listLevel() of a file succeeded")
 
 	// The same goes for reading through it.
@@ -185,7 +196,7 @@ func TestLocalStore_ListingStopsOnTheCaller(t *testing.T) {
 	assert.Equal(t, 1, seen, "listLevel() handed over more entries after the first one stopped it")
 
 	// A caller that fails is a failure of the listing.
-	errCaller := errors.New("caller failed")
+	errCaller := errCallerFailed
 
 	err = st.listLevel(t.Context(), dir, func(levelEntry) error {
 		return errCaller
@@ -198,13 +209,152 @@ func TestLocalStore_ListingStopsOnTheCaller(t *testing.T) {
 	assert.ErrorIs(t, err, errCaller, "listFiles() want the failure of the caller")
 }
 
-func TestLocalStore_StoragePathOfAnUnrelatedFile(t *testing.T) {
+// Both ways of listing a local directory walk it alike: a root that is a file
+// is the one file, a missing directory holds nothing, a caller stops or fails
+// the walk from any depth, and a canceled run ends it.
+func TestLocalStore_Walks(t *testing.T) {
 	t.Parallel()
 
-	// A path that cannot be expressed relative to the root is handed back as
-	// it is rather than being turned into nonsense.
-	st := &localStore{root: filepath.Join("relative", "root")}
+	const (
+		treeDir   = "tree"
+		fileRoot  = "file.seg"
+		deepFile  = "tree/b/d/e.seg"
+		innerPart = "/b/"
+	)
 
-	require.NotEmpty(t, st.storagePath(filepath.Join(string(filepath.Separator), "elsewhere", "s.seg")),
-		"storagePath() want the path it was given")
+	root := t.TempDir()
+	tree := []string{"tree/a.seg", "tree/b/c.seg", deepFile, "tree/f.seg"}
+
+	for _, p := range append([]string{fileRoot}, tree...) {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(fileBody), 0o600))
+	}
+
+	errCaller := errCallerFailed
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	kinds := []struct {
+		name string
+		list func(ctx context.Context, st *localStore, dir string, fn func(string) error) error
+	}{
+		{name: "listFiles", list: func(ctx context.Context, st *localStore, dir string, fn func(string) error) error {
+			return st.listFiles(ctx, dir, func(f file) error { return fn(f.Path) })
+		}},
+		{name: "listPaths", list: func(ctx context.Context, st *localStore, dir string, fn func(string) error) error {
+			return st.listPaths(ctx, dir, fn)
+		}},
+	}
+
+	tests := []struct {
+		name string
+		dir  string
+		ctx  context.Context
+		// stop is what the caller answers a path with.
+		stop    func(p string) error
+		want    []string
+		wantLen int
+		wantErr error
+	}{
+		{name: "file root", dir: fileRoot, want: []string{fileRoot}, wantLen: 1},
+		{name: "nested tree", dir: treeDir, want: tree, wantLen: len(tree)},
+		{name: "missing directory", dir: "nosuch"},
+		{
+			name: "stopped from a nested directory",
+			dir:  treeDir,
+			stop: func(p string) error {
+				if p == deepFile {
+					return errStopListing
+				}
+
+				return nil
+			},
+			want: []string{deepFile},
+		},
+		{
+			name: "failed from a nested directory",
+			dir:  treeDir,
+			stop: func(p string) error {
+				if strings.Contains(p, innerPart) {
+					return errCaller
+				}
+
+				return nil
+			},
+			wantErr: errCaller,
+		},
+		{name: "canceled", dir: treeDir, ctx: canceled, wantErr: context.Canceled},
+	}
+
+	for _, kind := range kinds {
+		for _, tt := range tests {
+			t.Run(kind.name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				ctx := tt.ctx
+				if ctx == nil {
+					ctx = t.Context()
+				}
+
+				var seen []string
+
+				err := kind.list(ctx, &localStore{root: root}, tt.dir, func(p string) error {
+					seen = append(seen, p)
+
+					if tt.stop != nil {
+						return tt.stop(p)
+					}
+
+					return nil
+				})
+				if tt.wantErr != nil {
+					require.ErrorIs(t, err, tt.wantErr)
+
+					return
+				}
+
+				require.NoError(t, err)
+
+				// A walk stopped by its caller hands over nothing after the
+				// path it was stopped on.
+				if tt.stop != nil {
+					require.NotEmpty(t, seen, msgPathsSeen)
+					assert.Equal(t, tt.want[0], seen[len(seen)-1], "last path seen")
+
+					return
+				}
+
+				assert.ElementsMatch(t, tt.want, seen, msgPathsSeen)
+				assert.Len(t, seen, tt.wantLen, msgPathsSeen)
+			})
+		}
+	}
+}
+
+// listFiles hands the files over in the lexical order of their paths, which
+// is what makes a seeded sample drawn from a directory repeatable.
+func TestLocalStore_ListFilesIsLexical(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	want := []string{"d/a.seg", "d/b/c.seg", "d/b/d.seg", "d/e.seg"}
+
+	for _, p := range want {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(fileBody), 0o600))
+	}
+
+	var seen []string
+
+	err := (&localStore{root: root}).listFiles(t.Context(), "d", func(f file) error {
+		seen = append(seen, f.Path)
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, want, seen)
 }

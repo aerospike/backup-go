@@ -149,6 +149,30 @@ type Stats struct {
 	ManifestsFailed int64
 	// Segments is the number of segments the run named to its caller.
 	Segments int64
+	// Named tells that the run named every segment it is going to name, so
+	// Segments is final. A run that failed never sets it.
+	Named bool
+	// SegmentsCounted is the number of segments the data directories of the
+	// streams a restore reads hold, counted so far. Every run counts them
+	// alongside naming its segments, by listing the directories, so the count
+	// is final once CountDone is set and CountErr is nil.
+	SegmentsCounted int64
+	// SegmentsEstimate is what SegmentsCounted is estimated to end on, from
+	// the directories counted so far, and SegmentsCounted itself once the
+	// count is done. A count that failed is estimated from what it got
+	// through.
+	SegmentsEstimate int64
+	// DirectoriesToCount is the number of directories the count lists, known
+	// once the shape of the backup is.
+	DirectoriesToCount int64
+	// DirectoriesCounted is the number of them listed so far.
+	DirectoriesCounted int64
+	// CountDone tells that the count is over, successfully or not.
+	CountDone bool
+	// CountErr is why the count failed, which leaves SegmentsCounted short of
+	// what the backup holds. It does not fail the run: the segments the run
+	// named are named and checked all the same.
+	CountErr error
 	// Unrecorded is the number of them that no manifest names.
 	Unrecorded int64
 	// ManifestsSuperseded is the number of change stream manifests the run
@@ -171,8 +195,13 @@ type Stats struct {
 // One backup is validated at a time, so the backup is fixed when the streamer
 // is created and every path it produces belongs to it.
 type Streamer struct {
-	store  store
-	logger *slog.Logger
+	// store is what the run lists and downloads manifests through. Its
+	// requests share one limit of concurrency, see WithConcurrency.
+	store store
+	// segments is what OpenSegment downloads segments through. It is not
+	// limited, so the number of segments checked at once is the caller's.
+	segments store
+	logger   *slog.Logger
 	// backupID names the directory of the backup.
 	backupID string
 	// prefix is the path the backup was written under, empty for a backup at
@@ -187,6 +216,8 @@ type Streamer struct {
 // Options are the settings of a Streamer.
 type Options struct {
 	// concurrency bounds the listings and manifest downloads running at once.
+	// The requests a run sends to the storage share it, whatever part of the
+	// run sends them.
 	concurrency int
 	// scanLimit bounds the files one listing looks at while sampling.
 	scanLimit int
@@ -217,7 +248,12 @@ func WithPath(prefix string) Option {
 }
 
 // WithConcurrency sets the number of listings and manifest downloads running at
-// once. Values below one are ignored.
+// once. It bounds the requests a run starts against the storage, a page of a
+// listing and the read of a directory being one each: naming the segments and
+// counting the segments the backup holds run at the same time and share the
+// limit. A manifest is read once its download started, outside of it, and
+// segment downloads, which OpenSegment serves, are not part of it. Values
+// below one are ignored.
 func WithConcurrency(n int) Option {
 	return func(s *Streamer) {
 		if n > 0 {
@@ -252,7 +288,7 @@ func newStreamer(st store, backupID string, opts ...Option) (*Streamer, error) {
 	}
 
 	s := &Streamer{
-		store:    st,
+		segments: st,
 		backupID: backupID,
 		// nil-safe default, so a missing logger never panics.
 		logger: slog.New(slog.DiscardHandler),
@@ -266,6 +302,16 @@ func newStreamer(st store, backupID string, opts ...Option) (*Streamer, error) {
 
 	for _, opt := range opts {
 		opt(s)
+	}
+
+	// Every request but a segment download shares one limit, so the listings
+	// counting the backup and the ones naming its segments do not add up to
+	// more than the concurrency asked for. A storage that cannot share one
+	// is used as it is, so a store wrapping another one shares the limit only
+	// if it forwards limited.
+	s.store = st
+	if ls, ok := st.(limitable); ok {
+		s.store = ls.limited(newLimiter(s.options.concurrency))
 	}
 
 	prefix, err := cleanPrefix(s.prefix)
@@ -284,8 +330,9 @@ func (s *Streamer) BackupID() string {
 	return s.backupID
 }
 
-// Stats reports what the run learned about the backup. It is meant to be read
-// once streaming is over.
+// Stats reports what the run learned about the backup. It is safe to call while
+// a run is going on, which is how its progress is followed: the counts are then
+// what the run got to so far.
 func (s *Streamer) Stats() Stats {
 	return s.stats.snapshot()
 }
@@ -294,7 +341,7 @@ func (s *Streamer) Stats() Stats {
 // ErrSegmentMissing when the storage does not hold it, which is what a manifest
 // naming a segment that is gone looks like. The caller closes the reader.
 func (s *Streamer) OpenSegment(ctx context.Context, seg *Segment) (io.ReadCloser, error) {
-	return s.store.open(ctx, seg.Path)
+	return s.segments.open(ctx, seg.Path)
 }
 
 // StreamAll sends every segment of the backup to out and closes it before
@@ -314,30 +361,54 @@ func (s *Streamer) OpenSegment(ctx context.Context, seg *Segment) (io.ReadCloser
 // change stream of a backup it says is fuzzy is skipped, as a restore skips it,
 // and the change stream of a node is read from its newest manifest alone.
 //
+// The segments the backup holds are counted alongside, see count.go: out is
+// closed as soon as every segment is sent, and StreamAll returns once the count
+// is done too, reporting it in Stats.SegmentsCounted.
+//
 // Nothing but the commit record and the manifests is downloaded here, and a
 // manifest is walked as it arrives. The work of one stream runs in parallel and
 // a slow consumer throttles it, so a backup of any size is walked at the speed
 // it is checked and never piles up in memory.
 func (s *Streamer) StreamAll(ctx context.Context, out chan<- Segment) error {
-	defer close(out)
+	s.stats.reset()
+
+	closeOut := sync.OnceFunc(func() { close(out) })
+	defer closeOut()
+
+	// A run that ends before counting leaves the count over, and failed.
+	defer s.stats.countDone.Store(true)
 
 	units, namespaces, err := s.restoredUnits(ctx)
 	if err != nil {
+		s.stats.countFailed(err)
+
 		return err
 	}
 
-	// The units are walked one after the other, each of them using the whole
-	// concurrency, because whether a unit falls back to its data directories
-	// is only known once its manifests have been read.
-	for i := range units {
-		if err := s.streamUnit(ctx, &units[i], out); err != nil {
-			return err
+	counts := newUnitCounts(units, true)
+
+	// Every unit lets go of what the count kept of it once the run is over,
+	// including the ones a failed run never named.
+	defer func() {
+		for _, uc := range counts {
+			uc.release()
 		}
-	}
+	}()
 
-	s.checkEmptyNamespaces(namespaces)
+	return s.nameAndCount(ctx, units, counts, false, closeOut, func(ctx context.Context) error {
+		// The units are walked one after the other, each of them using the
+		// whole concurrency, because whether a unit falls back to its data
+		// directories is only known once its manifests have been read.
+		for i := range units {
+			if err := s.streamUnit(ctx, &units[i], counts[i], out); err != nil {
+				return err
+			}
+		}
 
-	return nil
+		s.checkEmptyNamespaces(namespaces)
+
+		return nil
+	})
 }
 
 // checkEmptyNamespaces reports the namespaces of the backup a restore finds no
@@ -407,7 +478,11 @@ func (s *Streamer) countQueryManifest(u *unit, m file) {
 
 // streamUnit sends every segment of one stream of one namespace: the ones its
 // manifests record, and then the ones the storage holds that they do not.
-func (s *Streamer) streamUnit(ctx context.Context, u *unit, out chan<- Segment) error {
+func (s *Streamer) streamUnit(ctx context.Context, u *unit, uc *unitCount, out chan<- Segment) error {
+	// What the count kept of the unit is not needed once it is named,
+	// whichever way that went.
+	defer uc.release()
+
 	rec := newRecorded()
 
 	recorded, err := s.streamManifests(ctx, u, rec, out)
@@ -416,7 +491,7 @@ func (s *Streamer) streamUnit(ctx context.Context, u *unit, out chan<- Segment) 
 	}
 
 	if recorded > 0 {
-		return s.streamUnrecorded(ctx, u, rec, out)
+		return s.streamUnrecorded(ctx, u, uc, rec, out)
 	}
 
 	s.logger.WarnContext(ctx, "the manifests of the stream recorded no segment, falling back to its data",
@@ -877,6 +952,13 @@ func (s *Streamer) newUnit(ctx context.Context, namespace string, stream Stream,
 
 	err := s.store.listLevel(ctx, u.data(), func(entry levelEntry) error {
 		if entry.IsDir {
+			// An object storage holds a key with dot segments as it is, and
+			// a directory named after one of them is not a partition: it
+			// would be the data directory, or the unit, once joined.
+			if entry.Name == "." || entry.Name == ".." {
+				return nil
+			}
+
 			u.partitions = append(u.partitions, entry.Name)
 
 			return nil
@@ -914,7 +996,7 @@ func (s *Streamer) newUnit(ctx context.Context, namespace string, stream Stream,
 }
 
 // stats counts what a run went through. It is written by every goroutine of a
-// run and read once it is over.
+// run, read by Stats at any time, and cleared when the next run starts.
 type stats struct {
 	mu         sync.Mutex
 	issues     []ManifestIssue
@@ -935,6 +1017,62 @@ type stats struct {
 	segments        atomic.Int64
 	unrecorded      atomic.Int64
 	superseded      atomic.Int64
+
+	// named is set once every segment of the run is named.
+	named atomic.Bool
+	// segmentsCounted, dirsToCount and dirsCounted are how far the count of
+	// the segments the backup holds went, and counts, guarded by mu, is where
+	// it is at for every unit while an estimate needs it.
+	segmentsCounted atomic.Int64
+	dirsToCount     atomic.Int64
+	dirsCounted     atomic.Int64
+	counts          []*unitCount
+	// countDone is set once the count is over, and countErr, guarded by mu,
+	// is why it failed.
+	countDone atomic.Bool
+	countErr  error
+}
+
+// reset clears what the previous run counted, so that a streamer can serve
+// more than one run.
+func (s *stats) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.issues = nil
+	s.commit = CommitRecord{}
+	s.skipChange = false
+	s.queryByNS = nil
+	s.changeNodes = nil
+	s.empty = nil
+	s.counts = nil
+	s.countErr = nil
+
+	for _, n := range []*atomic.Int64{
+		&s.namespaces, &s.manifestsFound, &s.manifestsRead, &s.manifestsFailed, &s.segments,
+		&s.unrecorded, &s.superseded, &s.segmentsCounted, &s.dirsToCount, &s.dirsCounted,
+	} {
+		n.Store(0)
+	}
+
+	s.named.Store(false)
+	s.countDone.Store(false)
+}
+
+// setCounts records the count of every unit, which the estimate is made of.
+func (s *stats) setCounts(counts []*unitCount) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.counts = counts
+}
+
+// countFailed records why the count of the segments the backup holds failed.
+func (s *stats) countFailed(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.countErr = err
 }
 
 // addManifestIssue records a manifest that could not be used, describing the
@@ -1042,6 +1180,19 @@ func (s *stats) snapshot() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// The flags are read before the values they tell final: a value written
+	// before its flag is set is then read whole.
+	done := s.countDone.Load()
+	named := s.named.Load()
+	counted := s.segmentsCounted.Load()
+
+	// A count that failed still has the units it got through, which estimate
+	// the ones it did not.
+	estimate := counted
+	if s.counts != nil && (!done || s.countErr != nil) {
+		estimate = max(estimateSegments(s.counts), counted)
+	}
+
 	return Stats{
 		ManifestIssues:  slices.Clone(s.issues),
 		Namespaces:      s.namespaces.Load(),
@@ -1050,6 +1201,14 @@ func (s *stats) snapshot() Stats {
 		ManifestsFailed: s.manifestsFailed.Load(),
 		Segments:        s.segments.Load(),
 		Unrecorded:      s.unrecorded.Load(),
+
+		Named:              named,
+		SegmentsCounted:    counted,
+		SegmentsEstimate:   estimate,
+		DirectoriesToCount: s.dirsToCount.Load(),
+		DirectoriesCounted: s.dirsCounted.Load(),
+		CountDone:          done,
+		CountErr:           s.countErr,
 
 		ManifestsSuperseded: s.superseded.Load(),
 		Commit:              s.commit,

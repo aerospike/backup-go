@@ -25,8 +25,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/models"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/segment"
@@ -90,9 +92,44 @@ const (
 
 // Messages repeated across the tests.
 const (
-	msgValidateIssues = "Validate() reported issues: %+v"
-	msgReport         = "report = %+v"
+	msgValidateIssues   = "Validate() reported issues: %+v"
+	msgReport           = "report = %+v"
+	msgTotalSegments    = "total segments"
+	msgCheckedSegments  = "checked segments"
+	msgWaitingForCount  = "segments are checked, waiting for the total segment count"
+	runFull             = "full run"
+	runSampled          = "sampled run"
+	countFailureMessage = "listing failed"
 )
+
+// testTimeout bounds how long a test waits for something that, when the code
+// is right, happens at once.
+const testTimeout = 10 * time.Second
+
+const (
+	msgRunOver       = "progress of a run that is over"
+	msgCountDone     = "count done"
+	msgCountFailed   = "failed to count the segments of the backup, the total is unknown"
+	msgWaitNotLogged = "the wait for the segment count was not logged"
+	// diskNamespace is the namespace of the backups the tests write on disk.
+	diskNamespace = "test"
+)
+
+// diskStreamDir locates a directory of the query stream of a backup written on
+// disk.
+func diskStreamDir(root, backupID, dir string) string {
+	return filepath.Join(root, backupID, "ns", diskNamespace, "query-stream", dir)
+}
+
+// writeCommitRecord writes the commit record of a complete strict backup.
+func writeCommitRecord(t *testing.T, root, backupID, namespace string) {
+	t.Helper()
+
+	metadata := `{"backup_id":"` + backupID + `","namespace":"` + namespace +
+		`","status":"complete","achieved_consistency":"strict"}`
+	require.NoError(t, os.WriteFile(filepath.Join(root, backupID, "metadata.json"), []byte(metadata), 0o600),
+		"write commit record")
+}
 
 var errOpenSegment = errors.New("open failed")
 
@@ -161,6 +198,19 @@ type stubStreamer struct {
 	// fromManifest is set.
 	manifestOf func(n int) string
 
+	// countGate, when set, keeps a run counting the segments of the backup
+	// after its segments are sent, until it is closed. Without it the count
+	// is over before the run starts naming.
+	countGate <-chan struct{}
+	// countErr is why the count of the segments of the backup failed.
+	countErr error
+	// noCount makes the streamer one that does not count at all.
+	noCount bool
+	// named, namedCount and countDone are how far the last run went.
+	named      atomic.Bool
+	namedCount atomic.Int64
+	countDone  atomic.Bool
+
 	opened atomic.Int64
 }
 
@@ -179,13 +229,37 @@ func (s *stubStreamer) BackupID() string {
 }
 
 func (s *stubStreamer) StreamAll(ctx context.Context, out chan<- streamers.Segment) error {
-	return s.stream(ctx, s.segments, out)
+	return s.run(ctx, s.segments, out)
 }
 
 func (s *stubStreamer) StreamSample(
 	ctx context.Context, n int, out chan<- streamers.Segment,
 ) error {
-	return s.stream(ctx, min(n, s.segments), out)
+	return s.run(ctx, min(n, s.segments), out)
+}
+
+// run names count segments and, while countGate holds, keeps counting the
+// backup after out is closed, as the streamers of this module do.
+func (s *stubStreamer) run(ctx context.Context, count int, out chan<- streamers.Segment) error {
+	s.named.Store(false)
+	s.countDone.Store(s.countGate == nil && !s.noCount)
+
+	defer func() { s.countDone.Store(!s.noCount) }()
+
+	if err := s.stream(ctx, count, out); err != nil {
+		return err
+	}
+
+	if s.countGate == nil {
+		return nil
+	}
+
+	select {
+	case <-s.countGate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *stubStreamer) stream(ctx context.Context, count int, out chan<- streamers.Segment) error {
@@ -232,6 +306,9 @@ func (s *stubStreamer) stream(ctx context.Context, count int, out chan<- streame
 		}
 	}
 
+	s.namedCount.Store(int64(count))
+	s.named.Store(true)
+
 	return nil
 }
 
@@ -257,10 +334,45 @@ func (s *stubStreamer) OpenSegment(
 
 func (s *stubStreamer) Stats() streamers.Stats {
 	stats := s.stats
-	stats.Segments = int64(s.segments)
+	stats.Segments = s.namedCount.Load()
+	stats.Named = s.named.Load()
+	stats.SegmentsCounted = int64(s.segments)
+	stats.SegmentsEstimate = int64(s.segments)
+	stats.CountDone = s.countDone.Load()
+	stats.CountErr = s.countErr
 
 	return stats
 }
+
+// signalHandler is a log handler closing logged once a record with message is
+// logged at level, and counting the records with it.
+type signalHandler struct {
+	level   slog.Level
+	message string
+	once    sync.Once
+	logged  chan struct{}
+	times   atomic.Int64
+}
+
+func newSignalHandler(level slog.Level, message string) *signalHandler {
+	return &signalHandler{level: level, message: message, logged: make(chan struct{})}
+}
+
+func (h *signalHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // the signature is fixed by slog.Handler.
+func (h *signalHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == h.level && r.Message == h.message {
+		h.times.Add(1)
+		h.once.Do(func() { close(h.logged) })
+	}
+
+	return nil
+}
+
+func (h *signalHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *signalHandler) WithGroup(string) slog.Handler { return h }
 
 // zeroReader is an endless source of zero bytes.
 type zeroReader struct{}
@@ -639,8 +751,399 @@ func TestSegValidator_SamplingDownloadsOnlyTheSample(t *testing.T) {
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), sampleSize)
 	require.NoError(t, err)
 
-	require.EqualValues(t, sampleSize, report.CheckedSegments, "checked segments")
+	require.EqualValues(t, sampleSize, report.CheckedSegments, msgCheckedSegments)
 	require.EqualValues(t, sampleSize, streamer.opened.Load(), "downloaded segments")
+	assert.EqualValues(t, segments, report.TotalSegments, msgTotalSegments)
+}
+
+// A check over before the count waits for it, says so in the log, and reports
+// the total once the count is done; Progress follows the run all along. A count
+// over before the check is not waited for, and nothing is logged.
+func TestSegValidator_WaitsForTheSegmentCount(t *testing.T) {
+	t.Parallel()
+
+	const (
+		segments   = 30
+		sampleSize = 10
+	)
+
+	tests := []struct {
+		name       string
+		sampleSize int
+		gated      bool
+		wantCheck  int64
+	}{
+		{name: runSampled, sampleSize: sampleSize, gated: true, wantCheck: sampleSize},
+		{name: runFull, sampleSize: CheckAll, gated: true, wantCheck: segments},
+		{name: "count over first", sampleSize: sampleSize, wantCheck: sampleSize},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), segments)
+			handler := newSignalHandler(slog.LevelInfo, msgWaitingForCount)
+			v := newTestSegValidator(t, streamer, WithLogger(slog.New(handler)))
+
+			gate := make(chan struct{})
+			if tt.gated {
+				streamer.countGate = gate
+			}
+
+			// Progress is read all along the run, which is what it is for.
+			validated := make(chan struct{})
+			polled := make(chan struct{})
+
+			go func() {
+				defer close(polled)
+
+				for {
+					select {
+					case <-validated:
+						return
+					default:
+						_ = v.Progress()
+					}
+				}
+			}()
+
+			// The count is let finish once the validator said it waits for
+			// it, which it says only after every segment is checked. A
+			// validator that never says so is let go after a while, so the
+			// test fails instead of hanging.
+			midRun := make(chan models.ValidationProgress, 1)
+
+			if tt.gated {
+				go func() {
+					defer close(gate)
+
+					select {
+					case <-handler.logged:
+						midRun <- v.Progress()
+					case <-time.After(testTimeout):
+						close(midRun)
+					}
+				}()
+			}
+
+			report, err := v.Validate(t.Context(), tt.sampleSize)
+			close(validated)
+			<-polled
+			require.NoError(t, err)
+
+			assert.EqualValues(t, segments, report.TotalSegments, msgTotalSegments)
+			assert.Equal(t, tt.wantCheck, report.CheckedSegments, msgCheckedSegments)
+			assert.InDelta(t, 100, v.Progress().Pct, 0, msgRunOver)
+
+			if !tt.gated {
+				assert.Zero(t, handler.times.Load(), "a count over first was waited for")
+
+				return
+			}
+
+			p, logged := <-midRun
+			require.True(t, logged, msgWaitNotLogged)
+			assert.Equal(t, tt.wantCheck, p.CheckedSegments, "segments checked while waiting")
+			assert.False(t, p.CountDone, "count over while waited for")
+			assert.Less(t, p.Pct, float64(100), "progress while waiting")
+		})
+	}
+}
+
+// A run canceled while it waits for the count is canceled, not reported.
+func TestSegValidator_CanceledWhileWaitingForTheCount(t *testing.T) {
+	t.Parallel()
+
+	gate := make(chan struct{})
+	defer close(gate)
+
+	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 30)
+	streamer.countGate = gate
+
+	handler := newSignalHandler(slog.LevelInfo, msgWaitingForCount)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// The run is canceled once the validator said it waits for the count,
+	// or after a while, so the test fails instead of hanging.
+	logged := make(chan bool, 1)
+
+	go func() {
+		defer cancel()
+
+		select {
+		case <-handler.logged:
+			logged <- true
+		case <-time.After(testTimeout):
+			logged <- false
+		}
+	}()
+
+	_, err := newTestSegValidator(t, streamer, WithLogger(slog.New(handler))).Validate(ctx, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, <-logged, msgWaitNotLogged)
+}
+
+// A count that fails, or a streamer that does not count, leaves the total
+// unknown, and the run still reports what it checked.
+func TestSegValidator_TotalUnknown(t *testing.T) {
+	t.Parallel()
+
+	const segments = 5
+
+	tests := []struct {
+		name       string
+		sampleSize int
+		countErr   error
+		noCount    bool
+		wantCheck  int64
+		// wantWarned is the number of times the failed count is logged.
+		wantWarned int64
+	}{
+		{
+			name: runFull, sampleSize: CheckAll, countErr: errors.New(countFailureMessage),
+			wantCheck: segments, wantWarned: 1,
+		},
+		{
+			name: runSampled, sampleSize: 2, countErr: errors.New(countFailureMessage),
+			wantCheck: 2, wantWarned: 1,
+		},
+		{name: "streamer not counting", sampleSize: 2, noCount: true, wantCheck: 2, wantWarned: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), segments)
+			streamer.countErr = tt.countErr
+			streamer.noCount = tt.noCount
+
+			handler := newSignalHandler(slog.LevelWarn, msgCountFailed)
+
+			v := newTestSegValidator(t, streamer, WithLogger(slog.New(handler)))
+
+			report, err := v.Validate(t.Context(), tt.sampleSize)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantWarned, handler.times.Load(), "failed count logged")
+
+			// A run that is over is over, whatever became of its count.
+			p := v.Progress()
+			assert.True(t, p.CountDone, msgCountDone)
+			assert.InDelta(t, 100, p.Pct, 0, msgRunOver)
+
+			assert.EqualValues(t, models.UnknownTotalSegments, report.TotalSegments, msgTotalSegments)
+			assert.Equal(t, tt.wantCheck, report.CheckedSegments, msgCheckedSegments)
+			assert.False(t, report.Failed(), "an unknown total fails the report")
+		})
+	}
+}
+
+func TestSegValidator_ProgressBeforeAndAfterARun(t *testing.T) {
+	t.Parallel()
+
+	const (
+		segments   = 8
+		sampleSize = 3
+	)
+
+	v := newTestSegValidator(t, newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), segments))
+
+	assert.Equal(t, models.ValidationProgress{}, v.Progress(), "progress before a run")
+
+	_, err := v.Validate(t.Context(), sampleSize)
+	require.NoError(t, err)
+
+	p := v.Progress()
+	assert.EqualValues(t, sampleSize, p.CheckedSegments, msgCheckedSegments)
+	assert.EqualValues(t, segments, p.SegmentsCounted, "segments counted")
+	assert.InDelta(t, 100, p.Pct, 0, msgRunOver)
+}
+
+// A sampled run over a backup on disk reports every segment the backup holds
+// as its total, and the sample as what it checked.
+func TestSegValidator_SampledRunOnDiskReportsTheBackupSize(t *testing.T) {
+	t.Parallel()
+
+	const (
+		backupID   = "527139337"
+		partitions = 6
+		perPart    = 5
+		sampleSize = 5
+	)
+
+	root := t.TempDir()
+	segment := decodeSegmentHex(t, fixtureSegmentHex)
+	data := diskStreamDir(root, backupID, "data")
+
+	for p := range partitions {
+		dir := filepath.Join(data, fmt.Sprintf("p%d", p))
+		require.NoError(t, os.MkdirAll(dir, 0o750), "create partition directory")
+
+		for i := range perPart {
+			name := filepath.Join(dir, fmt.Sprintf("7-%010d-%06x.seg", p*100+i, p))
+			require.NoError(t, os.WriteFile(name, segment, 0o600), "write segment")
+		}
+	}
+
+	writeCommitRecord(t, root, backupID, diskNamespace)
+
+	streamer, err := streamers.NewLocal(root, backupID)
+	require.NoError(t, err)
+
+	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), sampleSize)
+	require.NoError(t, err)
+
+	assert.EqualValues(t, partitions*perPart, report.TotalSegments, msgTotalSegments)
+	assert.EqualValues(t, sampleSize, report.CheckedSegments, msgCheckedSegments)
+}
+
+func TestProgressOf(t *testing.T) {
+	t.Parallel()
+
+	countErr := errors.New(countFailureMessage)
+
+	tests := []struct {
+		name       string
+		checked    int64
+		sampleSize int
+		stats      streamers.Stats
+		want       models.ValidationProgress
+	}{
+		{
+			name:       "nothing known yet",
+			sampleSize: CheckAll,
+			want:       models.ValidationProgress{},
+		},
+		{
+			name:       "sample checked half, count a quarter",
+			checked:    5,
+			sampleSize: 10,
+			stats:      streamers.Stats{SegmentsCounted: 40, DirectoriesToCount: 8, DirectoriesCounted: 2},
+			want: models.ValidationProgress{
+				CheckedSegments: 5, SegmentsToCheck: 10, CheckedPct: 50,
+				SegmentsCounted: 40, DirectoriesToCount: 8, DirectoriesCounted: 2, CountedPct: 25,
+				Pct: 25,
+			},
+		},
+		{
+			// Drawn from the manifests, a sample may hold segments the
+			// storage lost, so it is not capped by the count.
+			name:       "a sample is not capped by the count",
+			checked:    3,
+			sampleSize: 10,
+			stats: streamers.Stats{
+				SegmentsCounted: 4, SegmentsEstimate: 4, DirectoriesToCount: 2, DirectoriesCounted: 2, CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 3, SegmentsToCheck: 10, CheckedPct: 30,
+				SegmentsCounted: 4, DirectoriesToCount: 2, DirectoriesCounted: 2, CountedPct: 100,
+				CountDone: true, Pct: 30,
+			},
+		},
+		{
+			name:       "full run before any directory is counted",
+			checked:    7,
+			sampleSize: CheckAll,
+			stats:      streamers.Stats{DirectoriesToCount: 10},
+			want:       models.ValidationProgress{CheckedSegments: 7, DirectoriesToCount: 10},
+		},
+		{
+			name:       "full run checks what the streamer estimates until the count is done",
+			checked:    30,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				SegmentsCounted: 30, SegmentsEstimate: 300, DirectoriesToCount: 10, DirectoriesCounted: 1,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 30, SegmentsToCheck: 300, SegmentsToCheckEstimated: true, CheckedPct: 10,
+				SegmentsCounted: 30, DirectoriesToCount: 10, DirectoriesCounted: 1, CountedPct: 10,
+				Pct: 10,
+			},
+		},
+		{
+			name:       "full run after the count is done",
+			checked:    1,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				SegmentsCounted: 3, SegmentsEstimate: 3, DirectoriesToCount: 1, DirectoriesCounted: 1, CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 1, SegmentsToCheck: 3, SegmentsToCheckEstimated: true, CheckedPct: 33.33,
+				SegmentsCounted: 3, DirectoriesToCount: 1, DirectoriesCounted: 1, CountedPct: 100,
+				CountDone: true, Pct: 33.33,
+			},
+		},
+		{
+			name:       "full run estimating what its failed count did not get through",
+			checked:    30,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				SegmentsCounted: 30, SegmentsEstimate: 300, DirectoriesToCount: 10, DirectoriesCounted: 1,
+				CountDone: true, CountErr: countErr,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 30, SegmentsToCheck: 300, SegmentsToCheckEstimated: true, CheckedPct: 10,
+				SegmentsCounted: 30, DirectoriesToCount: 10, DirectoriesCounted: 1, CountedPct: 100,
+				CountDone: true, Pct: 10,
+			},
+		},
+		{
+			name:       "a run nearly done is not done",
+			checked:    999_950,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				SegmentsCounted: 1_000_000, SegmentsEstimate: 1_000_000, DirectoriesToCount: 1, DirectoriesCounted: 1,
+				CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 999_950, SegmentsToCheck: 1_000_000, SegmentsToCheckEstimated: true,
+				CheckedPct: 99.99, SegmentsCounted: 1_000_000, DirectoriesToCount: 1, DirectoriesCounted: 1,
+				CountedPct: 100, CountDone: true, Pct: 99.99,
+			},
+		},
+		{
+			name:       "full run whose count failed",
+			checked:    2,
+			sampleSize: CheckAll,
+			stats:      streamers.Stats{SegmentsCounted: 1, DirectoriesToCount: 4, CountDone: true, CountErr: countErr},
+			want: models.ValidationProgress{
+				CheckedSegments: 2, SegmentsCounted: 1, DirectoriesToCount: 4, CountedPct: 100,
+				CountDone: true,
+			},
+		},
+		{
+			name:       "named segments are exact and missing ones do not exceed 100",
+			checked:    6,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				Named: true, Segments: 6, SegmentsCounted: 5, SegmentsEstimate: 5,
+				DirectoriesToCount: 1, DirectoriesCounted: 1, CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 6, SegmentsToCheck: 6, CheckedPct: 100,
+				SegmentsCounted: 5, DirectoriesToCount: 1, DirectoriesCounted: 1, CountedPct: 100,
+				CountDone: true, Pct: 100,
+			},
+		},
+		{
+			name:       "a run naming nothing has nothing to check",
+			sampleSize: 10,
+			stats:      streamers.Stats{Named: true, CountDone: true},
+			want:       models.ValidationProgress{CheckedPct: 100, CountedPct: 100, CountDone: true, Pct: 100},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, progressOf(tt.checked, tt.sampleSize, &tt.stats))
+		})
+	}
 }
 
 func TestSegValidator_MissingSegmentOfAManifest(t *testing.T) {
@@ -895,28 +1398,24 @@ func TestSegValidator_EmptyNamespaceOnDisk(t *testing.T) {
 
 	const (
 		backupID   = "527139336"
-		namespace  = "test"
 		partitions = 8
 	)
 
 	root := t.TempDir()
-	manifests := filepath.Join(root, backupID, "ns", namespace, "query-stream", "manifest")
+	manifests := diskStreamDir(root, backupID, "manifest")
 
 	require.NoError(t, os.MkdirAll(manifests, 0o750), "create manifest directory")
 
 	for p := range partitions {
 		body := fmt.Sprintf(`{"backup_id":%q,"namespace":%q,"partition_id":%d,"format_version":1,`+
 			`"checksum_algorithm":"crc32c","entry_count":0,"segments":[],"partition_complete":true}`,
-			backupID, namespace, p)
+			backupID, diskNamespace, p)
 
 		name := filepath.Join(manifests, fmt.Sprintf("%d-7-0000181197010-%06x.json", p, p))
 		require.NoError(t, os.WriteFile(name, []byte(body), 0o600), "write manifest")
 	}
 
-	metadata := `{"backup_id":"` + backupID + `","namespace":"` + namespace +
-		`","status":"complete","achieved_consistency":"strict"}`
-	require.NoError(t, os.WriteFile(filepath.Join(root, backupID, "metadata.json"), []byte(metadata), 0o600),
-		"write commit record")
+	writeCommitRecord(t, root, backupID, diskNamespace)
 
 	streamer, err := streamers.NewLocal(root, backupID)
 	require.NoError(t, err)

@@ -98,7 +98,15 @@ type Streamer interface {
 	StreamSample(ctx context.Context, n int, out chan<- streamers.Segment) error
 	// OpenSegment downloads the payload of one segment.
 	OpenSegment(ctx context.Context, seg *streamers.Segment) (io.ReadCloser, error)
-	// Stats is what the streamer learned about the backup on its way.
+	// Stats is what the streamer learned about the backup on its way. It is
+	// safe to call while streaming goes on.
+	//
+	// Both ways of streaming also count the segments the backup holds, and
+	// return once the count is over, which Stats reports with
+	// SegmentsCounted, CountDone and CountErr. A streamer that does not count
+	// returns with CountDone unset: the run then takes its count as not done,
+	// with streamers.ErrNotCounted, and the report gives the total as
+	// models.UnknownTotalSegments.
 	Stats() streamers.Stats
 }
 
@@ -115,6 +123,19 @@ type SegValidator struct {
 	parallel int
 	// maxIssues bounds the number of issues a report carries.
 	maxIssues int
+
+	// current is the run going on, or the last one, which Progress reports
+	// on.
+	current atomic.Pointer[runProgress]
+}
+
+// runProgress is what Progress needs of a run.
+type runProgress struct {
+	collector  *collector
+	sampleSize int
+	// streamed is set once the streamer returned, and over once the run is.
+	streamed atomic.Bool
+	over     atomic.Bool
 }
 
 // Option configures a SegValidator.
@@ -179,8 +200,20 @@ func NewSegValidator(streamer Streamer, opts ...Option) (*SegValidator, error) {
 //
 // If sampleSize is CheckAll, every segment of the backup is parsed. Otherwise
 // the streamer picks sampleSize segments at random and only those are
-// downloaded, which is what makes a spot check of a backup of any size cost the
-// same.
+// downloaded, which is what keeps a spot check of a backup of any size from
+// downloading more than its sample.
+//
+// Either way the segments the backup holds are counted by listing the data
+// directories of the streams a restore reads alongside the check, so the
+// report tells how big the backup is next to how much of it was checked. That
+// listing is the part of a sampled run that grows with the backup. A check over
+// before the count waits for it and logs that it does. A count the storage
+// refuses does not fail the run: the report then gives the total as
+// models.UnknownTotalSegments.
+//
+// Progress follows the run while it goes on. A SegValidator runs one Validate
+// at a time: the streamer counts for one run, and a run that starts clears
+// what the one before it counted.
 //
 // Anything wrong with a segment is recorded in the report rather than aborting
 // the run; only a canceled context and a storage that stops answering stop it
@@ -194,9 +227,16 @@ func (v *SegValidator) Validate(
 	// throttles the streaming instead of letting segments pile up in memory.
 	segments := make(chan streamers.Segment, v.parallel)
 
+	run := &runProgress{collector: c, sampleSize: sampleSize}
+	v.current.Store(run)
+
+	defer run.over.Store(true)
+
 	g, gctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
+		defer run.streamed.Store(true)
+
 		if sampleSize <= CheckAll {
 			return v.streamer.StreamAll(gctx, segments)
 		}
@@ -204,8 +244,14 @@ func (v *SegValidator) Validate(
 		return v.streamer.StreamSample(gctx, sampleSize, segments)
 	})
 
+	var checkers sync.WaitGroup
+
 	for range v.parallel {
+		checkers.Add(1)
+
 		g.Go(func() error {
+			defer checkers.Done()
+
 			for seg := range segments {
 				v.checkSegment(gctx, &seg, c)
 
@@ -218,11 +264,14 @@ func (v *SegValidator) Validate(
 		})
 	}
 
+	checkers.Wait()
+	v.logPendingCount(gctx, run)
+
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 
-	streamed := v.streamer.Stats()
+	streamed := run.stats(v.streamer)
 
 	// A run counting no segment is not a failure by itself: a namespace that
 	// held no records is backed up into manifests recording nothing, and such a
@@ -234,6 +283,13 @@ func (v *SegValidator) Validate(
 
 	report := c.report(v.streamer.BackupID(), &streamed)
 
+	if err := streamed.CountErr; err != nil {
+		v.logger.WarnContext(ctx, "failed to count the segments of the backup, the total is unknown",
+			slog.String("backupId", report.BackupID),
+			slog.Any("error", err),
+		)
+	}
+
 	if err := report.Commit.Refusal; err != nil {
 		v.logger.WarnContext(ctx, "a restore would refuse the backup",
 			slog.String("backupId", report.BackupID),
@@ -242,6 +298,145 @@ func (v *SegValidator) Validate(
 	}
 
 	return report, nil
+}
+
+// logPendingCount logs that the segments are checked while the streamer is
+// still counting the segments of the backup, so that a run waiting for the
+// count is not mistaken for a stuck one. It logs nothing when the count is
+// already over, the streamer returned without counting, or the run failed.
+func (v *SegValidator) logPendingCount(ctx context.Context, run *runProgress) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	streamed := run.stats(v.streamer)
+	if streamed.CountDone {
+		return
+	}
+
+	v.logger.InfoContext(ctx, "segments are checked, waiting for the total segment count",
+		slog.String("backupId", v.streamer.BackupID()),
+		slog.Int64("segmentsCounted", streamed.SegmentsCounted),
+		slog.Int64("directoriesCounted", streamed.DirectoriesCounted),
+		slog.Int64("directoriesToCount", streamed.DirectoriesToCount),
+		slog.Float64("countedPct", countedPct(&streamed)),
+	)
+}
+
+// Progress reports how far the run going on is, or the last run once it is
+// over. It is safe to call from another goroutine while Validate runs, which is
+// what it is for, and returns zero values before the first run starts. Right
+// as a run starts, before its streamer clears what the last run counted, it
+// may still tell the count of the last run.
+func (v *SegValidator) Progress() models.ValidationProgress {
+	r := v.current.Load()
+	if r == nil {
+		return models.ValidationProgress{}
+	}
+
+	streamed := r.stats(v.streamer)
+
+	return progressOf(r.collector.checkedSegments.Load(), r.sampleSize, &streamed)
+}
+
+// stats is what the streamer reports of the run. A streamer that returned
+// without counting never will, so its count is taken as over and not done.
+func (r *runProgress) stats(streamer Streamer) streamers.Stats {
+	// Whether the streamer returned is read before what it reports, so a
+	// count it finished on its way out is seen whole.
+	returned := r.streamed.Load()
+	streamed := streamer.Stats()
+
+	if returned && !streamed.CountDone {
+		streamed.CountDone = true
+		streamed.CountErr = streamers.ErrNotCounted
+	}
+
+	return streamed
+}
+
+// progressOf works out the progress of a run that checked checked segments,
+// asked for sampleSize of them, from what the streamer reports.
+func progressOf(checked int64, sampleSize int, streamed *streamers.Stats) models.ValidationProgress {
+	p := models.ValidationProgress{
+		CheckedSegments:    checked,
+		SegmentsCounted:    streamed.SegmentsCounted,
+		DirectoriesToCount: streamed.DirectoriesToCount,
+		DirectoriesCounted: streamed.DirectoriesCounted,
+		CountDone:          streamed.CountDone,
+	}
+
+	totalKnown := countSucceeded(streamed)
+
+	// What is going to be checked is exact once every segment is named. Until
+	// then a sample is as big as asked for, and a run over every segment is
+	// about as big as the count says, or as the streamer estimates from the
+	// directories counted so far, which it still does when the count failed.
+	// A sample is not capped by the count: drawn from the manifests, it may
+	// hold segments the storage lost.
+	switch {
+	case streamed.Named:
+		p.SegmentsToCheck = streamed.Segments
+	case sampleSize > CheckAll:
+		p.SegmentsToCheck = int64(sampleSize)
+	case totalKnown:
+		p.SegmentsToCheck = streamed.SegmentsCounted
+		p.SegmentsToCheckEstimated = true
+	case streamed.SegmentsEstimate > 0:
+		p.SegmentsToCheck = streamed.SegmentsEstimate
+		p.SegmentsToCheckEstimated = true
+	}
+
+	switch {
+	case p.SegmentsToCheck > 0:
+		p.CheckedPct = percent(checked, p.SegmentsToCheck)
+	case streamed.Named:
+		// A run naming no segment has none to check.
+		p.CheckedPct = maxPct
+	}
+
+	p.CountedPct = countedPct(streamed)
+	p.Pct = min(p.CheckedPct, p.CountedPct)
+
+	return p
+}
+
+// countedPct is how far the count went, as a percentage of the directories
+// it lists, and maxPct once it is over.
+func countedPct(streamed *streamers.Stats) float64 {
+	switch {
+	case streamed.CountDone:
+		return maxPct
+	case streamed.DirectoriesToCount > 0:
+		return percent(streamed.DirectoriesCounted, streamed.DirectoriesToCount)
+	default:
+		return 0
+	}
+}
+
+// countSucceeded reports whether the streamer counted the segments the backup
+// holds in full, which makes SegmentsCounted their total.
+func countSucceeded(streamed *streamers.Stats) bool {
+	return streamed.CountDone && streamed.CountErr == nil
+}
+
+const (
+	// maxPct is the percentage of something done.
+	maxPct = 100
+	// pctScale turns a ratio into a percentage, and pctPrecision keeps two
+	// decimals of it.
+	pctScale     = 100
+	pctPrecision = 100
+)
+
+// percent is done as a percentage of total, truncated to two decimals and
+// never above maxPct: a run over every segment checks the missing ones too,
+// which the count of what the storage holds does not include. It is truncated,
+// not rounded, so that it reaches maxPct only once done reaches total.
+func percent(done, total int64) float64 {
+	// Integer division truncates exactly, where a float could land just below
+	// a whole hundredth.
+	return min(float64(done*pctScale*pctPrecision/total)/pctPrecision, maxPct)
 }
 
 // commitReport describes the commit record the streamer read. The backup is
@@ -271,6 +466,17 @@ func commitReport(streamed *streamers.Stats) models.CommitReport {
 		Strict:              strict,
 		ChangeStreamSkipped: streamed.ChangeStreamSkipped,
 	}
+}
+
+// totalSegments is the number of segments the backup holds, as the streamer
+// counted them, or models.UnknownTotalSegments when the count failed or the
+// streamer did not count.
+func totalSegments(streamed *streamers.Stats) int64 {
+	if !countSucceeded(streamed) {
+		return models.UnknownTotalSegments
+	}
+
+	return streamed.SegmentsCounted
 }
 
 // foundNothing reports whether a run found nothing at all in the storage: no
@@ -546,7 +752,7 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 	return &models.ValidationReport{
 		BackupID:        backupID,
 		Issues:          c.issues,
-		TotalSegments:   streamed.Segments,
+		TotalSegments:   totalSegments(streamed),
 		CheckedSegments: checked,
 		ValidSegments:   checked - invalid,
 		InvalidSegments: invalid,

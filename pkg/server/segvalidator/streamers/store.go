@@ -77,10 +77,26 @@ type store interface {
 	// not exist yields nothing.
 	listFiles(ctx context.Context, dir string, fn func(file) error) error
 
+	// listPaths calls fn with the path of every file below dir, recursively,
+	// in no particular order, and stops like listFiles does. It is listFiles
+	// for a caller that needs no more than the paths, which a local directory
+	// hands over without reading anything about every file.
+	listPaths(ctx context.Context, dir string, fn func(string) error) error
+
 	// open reads one file, returning ErrSegmentMissing when there is no such
 	// file. It is the only operation of this interface that transfers the
 	// contents of a backup.
 	open(ctx context.Context, path string) (io.ReadCloser, error)
+}
+
+// limitable is a store whose requests can share a limit. A store wrapping
+// another one implements it by wrapping what the inner store's limited
+// returns; one that does not is used without a limit.
+type limitable interface {
+	// limited returns the same store, starting no more requests at once than
+	// limit lets it. A slot is held for the request alone, never while a
+	// caller is handed what it returned.
+	limited(limit *limiter) store
 }
 
 // stopped turns the way a caller says it has seen enough into the end of a
@@ -109,6 +125,41 @@ func listDirs(ctx context.Context, st store, dir string) ([]string, error) {
 	}
 
 	return dirs, nil
+}
+
+// limiter bounds the requests running at once, whichever part of a run sends
+// them. A nil limiter bounds nothing.
+type limiter struct {
+	slots chan struct{}
+}
+
+// newLimiter creates a limiter of n slots.
+func newLimiter(n int) *limiter {
+	return &limiter{slots: make(chan struct{}, max(n, 1))}
+}
+
+// acquire takes a slot, waiting for one to be given back, or gives up when ctx
+// is done.
+func (l *limiter) acquire(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+
+	select {
+	case l.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// release gives back a slot taken by acquire.
+func (l *limiter) release() {
+	if l == nil {
+		return
+	}
+
+	<-l.slots
 }
 
 // send hands v to ch, giving up when ctx is done, so a canceled run never

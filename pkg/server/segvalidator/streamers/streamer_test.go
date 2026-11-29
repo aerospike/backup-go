@@ -43,6 +43,24 @@ type faultyStore struct {
 	failOpen  func(storagePath string) error
 }
 
+// limitStore returns st sharing limit, when it can.
+func limitStore(st store, limit *limiter) store {
+	if ls, ok := st.(limitable); ok {
+		return ls.limited(limit)
+	}
+
+	return st
+}
+
+// limited keeps the faults over the inner store sharing the limit, as a store
+// wrapping another one has to for the limit to hold.
+func (f *faultyStore) limited(limit *limiter) store {
+	faulty := *f
+	faulty.store = limitStore(f.store, limit)
+
+	return &faulty
+}
+
 func (f *faultyStore) listLevel(ctx context.Context, dir string, fn func(levelEntry) error) error {
 	if f.failLevel != nil {
 		if err := f.failLevel(dir); err != nil {
@@ -63,6 +81,16 @@ func (f *faultyStore) listFiles(ctx context.Context, dir string, fn func(file) e
 	return f.store.listFiles(ctx, dir, fn)
 }
 
+func (f *faultyStore) listPaths(ctx context.Context, dir string, fn func(string) error) error {
+	if f.failFiles != nil {
+		if err := f.failFiles(dir); err != nil {
+			return err
+		}
+	}
+
+	return f.store.listPaths(ctx, dir, fn)
+}
+
 func (f *faultyStore) open(ctx context.Context, storagePath string) (io.ReadCloser, error) {
 	if f.failOpen != nil {
 		if err := f.failOpen(storagePath); err != nil {
@@ -78,6 +106,19 @@ func failingOn(match string) func(string) error {
 	return func(p string) error {
 		if strings.Contains(p, match) {
 			return errStorage
+		}
+
+		return nil
+	}
+}
+
+// once lets fail fail the first operation it fails, and the next ones through.
+func once(fail func(string) error) func(string) error {
+	var failed atomic.Bool
+
+	return func(p string) error {
+		if err := fail(p); err != nil && failed.CompareAndSwap(false, true) {
+			return err
 		}
 
 		return nil

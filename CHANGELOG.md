@@ -70,6 +70,16 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `secrets:[<resource>:]<key>` reference, and returns an error of the same classes: `ErrInvalidConfig`, `ErrUnsupported`, `ErrCorruptData` or `ErrSecretAgent`.
   Before, only `ParseSecret` classified these errors, and it creates a new client and TLS
   config on every call, so a caller reusing one client had to copy the mapping. (BKRS-597)
+- `pkg/server/segvalidator` reports the records it read per stream:
+  `models.ValidationReport.QueryStreamRecords` counts the records of the base scan and
+  `models.ValidationReport.ChangeStreamRecords` those of the change stream. Before, only
+  `TotalRecords` was reported, which for a strict backup also counts the records saved by both
+  the base scan and the change stream twice, so it could exceed the number of records the
+  namespace held. `TotalRecords` stays the sum of both. Change stream records may duplicate base
+  scan ones, and a restore removes the duplicates; for a fuzzy backup the change stream is not
+  read and its count is 0. `models.ManifestReport.UnrecordedRecords` counts the records of the
+  segments no manifest names, which a restore does not apply although both counters include
+  them. (BKRS-569)
 
 ### Changed
 

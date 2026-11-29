@@ -406,6 +406,9 @@ type collector struct {
 	missingSegments  atomic.Int64
 	manifestProblems atomic.Int64
 	records          atomic.Int64
+	queryRecords     atomic.Int64
+	changeRecords    atomic.Int64
+	unrecordedRecs   atomic.Int64
 	parsedBytes      atomic.Int64
 }
 
@@ -419,6 +422,14 @@ func newCollector(maxIssues int) *collector {
 func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err error) {
 	c.checkedSegments.Add(1)
 	c.records.Add(int64(stats.RecordCount))
+
+	switch seg.Stream {
+	case streamers.QueryStream:
+		c.queryRecords.Add(int64(stats.RecordCount))
+	case streamers.ChangeStream:
+		c.changeRecords.Add(int64(stats.RecordCount))
+	}
+
 	c.parsedBytes.Add(int64(stats.ByteCount))
 
 	if seg.Manifest != "" {
@@ -426,6 +437,7 @@ func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err 
 	}
 
 	if seg.Unrecorded {
+		c.unrecordedRecs.Add(int64(stats.RecordCount))
 		c.addUnrecorded(seg)
 	}
 
@@ -528,6 +540,10 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 		InvalidSegments: invalid,
 		TotalRecords:    c.records.Load(),
 		TotalBytes:      c.parsedBytes.Load(),
+
+		QueryStreamRecords:  c.queryRecords.Load(),
+		ChangeStreamRecords: c.changeRecords.Load(),
+
 		Commit:          commitReport(streamed),
 		EmptyNamespaces: streamed.EmptyNamespaces,
 		Manifests: models.ManifestReport{
@@ -538,6 +554,8 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 			CheckedSegments: c.recordedSegments.Load(),
 			MissingSegments: c.missingSegments.Load(),
 			Unrecorded:      c.unrecordedCount.Load(),
+
+			UnrecordedRecords: c.unrecordedRecs.Load(),
 
 			UnrecordedExamples: c.unrecorded,
 

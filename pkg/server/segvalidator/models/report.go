@@ -50,8 +50,22 @@ type ValidationReport struct {
 	ValidSegments int64
 	// InvalidSegments is the number of segments that failed to parse.
 	InvalidSegments int64
-	// TotalRecords is the number of records read across all checked segments.
+	// TotalRecords is the number of records read across all checked segments,
+	// of both streams. For a strict backup it is not the number of records the
+	// namespace held: see ChangeStreamRecords.
 	TotalRecords int64
+	// QueryStreamRecords is the number of records read from checked query
+	// stream segments, the ones the base scan of the namespace wrote.
+	QueryStreamRecords int64
+	// ChangeStreamRecords is the number of records read from checked change
+	// stream segments, the changes recorded while the backup was running. A
+	// record updated shortly before the backup started, or while it was
+	// running, is saved by both the base scan and the change stream, so these
+	// records may duplicate query stream ones. A restore removes the
+	// duplicates. It is zero for a backup validated for a fuzzy restore, which
+	// never reads the change stream: Commit.ChangeStreamSkipped tells that
+	// case apart from a change stream that holds no records.
+	ChangeStreamRecords int64
 	// TotalBytes is the number of record bytes parsed, segment frames excluded.
 	TotalBytes int64
 }
@@ -112,6 +126,11 @@ type ManifestReport struct {
 	// manifest that never made it. They are reported rather than counted as
 	// problems, because a backup can hold them and still restore.
 	Unrecorded int64
+	// UnrecordedRecords is the number of records read from the unrecorded
+	// segments. A restore does not apply them, yet they are counted in
+	// TotalRecords and in the record count of their stream like any other, so
+	// this is how many of the records read a restore leaves out.
+	UnrecordedRecords int64
 	// UnrecordedExamples names some of them, capped like the issue lists.
 	UnrecordedExamples []string
 	// Problems is the total number of things wrong: unreadable manifests,

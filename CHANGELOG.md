@@ -65,6 +65,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `ExitCapHit` is true if it is true on any node. `NodeDone` is true if `Done` is; otherwise it
   is true only if `MissingLayoutNodes` is 0 and it is true on every node that is not a joiner,
   and false if every node is a joiner. (BKRS-598)
+- `ResolveSecret` resolves a value over an existing `secretagent.Client` (see
+  `NewSecretAgentClient`): like `ParseSecret`, it returns a plain value unchanged, fetches a
+  `secrets:[<resource>:]<key>` reference, and returns an error of the same classes: `ErrInvalidConfig`, `ErrUnsupported`, `ErrCorruptData` or `ErrSecretAgent`.
+  Before, only `ParseSecret` classified these errors, and it creates a new client and TLS
+  config on every call, so a caller reusing one client had to copy the mapping. (BKRS-597)
 
 ### Changed
 

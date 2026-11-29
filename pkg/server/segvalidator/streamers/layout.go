@@ -203,6 +203,9 @@ func isManifest(storagePath string) bool {
 type manifestHeader struct {
 	Namespace string
 	Partition string
+	// IncrRecords is the number of records of the incremental round a query
+	// stream manifest records, or nil when it records none.
+	IncrRecords *int64
 }
 
 // manifestSegment is one segment a manifest records: where it is, how big it
@@ -246,6 +249,8 @@ func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment
 			err = decodeValue(dec, &header.Namespace)
 		case "partition_id":
 			err = decodePartition(dec, &header.Partition)
+		case "num_incr_records":
+			err = decodeValue(dec, &header.IncrRecords)
 		case "segments":
 			err = decodeSegments(dec, fn)
 		default:

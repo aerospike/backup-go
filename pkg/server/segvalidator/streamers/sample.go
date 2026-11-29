@@ -301,8 +301,17 @@ func (s *Streamer) sampleManifest(ctx context.Context, u *unit, m file, quota in
 	}
 	defer body.Close()
 
-	recorded := newReservoir[manifestSegment](quota, rnd)
+	recorded := newReservoir[roundedSegment](quota, rnd)
 	header := manifestHeader{Namespace: u.namespace}
+
+	//nolint:unparam // The splitter passes segments on through a func that can fail, as sending does.
+	offer := func(seg manifestSegment, round Round) error {
+		recorded.offer(roundedSegment{seg: seg, round: round})
+
+		return nil
+	}
+
+	var splitter *roundSplitter[manifestSegment]
 
 	// Every entry is checked, not only the picked ones: the server aborts the
 	// restore on a malformed entry wherever it sits.
@@ -311,12 +320,26 @@ func (s *Streamer) sampleManifest(ctx context.Context, u *unit, m file, quota in
 			return err
 		}
 
-		recorded.offer(seg)
+		if u.stream != QueryStream {
+			return offer(seg, RoundUnknown)
+		}
 
-		return nil
+		if splitter == nil {
+			splitter = newRoundSplitter(header.IncrRecords, offer)
+		}
+
+		return splitter.push(seg, seg.RecordCount)
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// The segments held back to tell the rounds apart are offered too, and the
+	// sample stays uniform: the order they are offered in does not matter.
+	if splitter != nil {
+		if err := splitter.finish(true); err != nil {
+			return nil, err
+		}
 	}
 
 	// Unlike a run sending segments as it reads them, a sample is picked once
@@ -325,11 +348,12 @@ func (s *Streamer) sampleManifest(ctx context.Context, u *unit, m file, quota in
 	segments := make([]Segment, 0, len(recorded.result()))
 
 	for _, seg := range recorded.result() {
-		picked, err := u.segmentOfRecord(m, header, seg)
+		picked, err := u.segmentOfRecord(m, header, seg.seg)
 		if err != nil {
 			return nil, err
 		}
 
+		picked.Round = seg.round
 		segments = append(segments, picked)
 	}
 

@@ -70,6 +70,20 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `secrets:[<resource>:]<key>` reference, and returns an error of the same classes: `ErrInvalidConfig`, `ErrUnsupported`, `ErrCorruptData` or `ErrSecretAgent`.
   Before, only `ParseSecret` classified these errors, and it creates a new client and TLS
   config on every call, so a caller reusing one client had to copy the mapping. (BKRS-597)
+- `pkg/server/segvalidator` reports where the records it read come from. Before, only
+  `models.ValidationReport.TotalRecords` was reported, and for a backup that overlapped writes it
+  could reach double the number of records the namespace held, with no way to tell why. The
+  server scans every partition twice, and a record written shortly before or while the backup
+  ran is saved by both rounds and again by the change stream; a restore keeps one copy. Now
+  `BaseRoundRecords` counts the base round, which holds each record once,
+  `IncrementalRoundRecords` the incremental round, `ChangeStreamRecords` the change stream (0
+  for a fuzzy backup, which does not read it), and `UnclassifiedRecords` the query stream
+  records whose round cannot be told, as for a manifest that does not record
+  `num_incr_records`. `TotalRecords` stays the sum of the four. `streamers.Segment.Round` is
+  the round of a query stream segment, `streamers.RoundBase`, `streamers.RoundIncremental` or
+  `streamers.RoundUnknown`, told from the `num_incr_records` of its manifest.
+  `models.ManifestReport.UnrecordedRecords` counts the records of the segments no manifest
+  names, which a restore does not apply. (BKRS-569)
 
 ### Changed
 

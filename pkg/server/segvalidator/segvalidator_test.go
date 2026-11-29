@@ -144,8 +144,17 @@ type stubStreamer struct {
 	fromManifest bool
 	// unrecorded makes every segment one no manifest names.
 	unrecorded bool
-	// streamKind is the stream every segment belongs to.
+	// streamKind is the stream every segment belongs to, but the last
+	// changeSegments of them.
 	streamKind streamers.Stream
+	// changeSegments is the number of segments, taken from the end, that
+	// belong to the change stream and are served changePayload.
+	changeSegments int
+	// changePayload is what a change stream segment holds when
+	// changeSegments is set.
+	changePayload []byte
+	// round is the round every query stream segment belongs to.
+	round streamers.Round
 	// pathOf names the nth segment.
 	pathOf func(n int) string
 	// manifestOf names the manifest the nth segment came from, when
@@ -194,6 +203,16 @@ func (s *stubStreamer) stream(ctx context.Context, count int, out chan<- streame
 			Size:      int64(len(s.payload)),
 		}
 
+		if seg.Stream == streamers.QueryStream {
+			seg.Round = s.round
+		}
+
+		if i >= count-s.changeSegments {
+			seg.Stream = streamers.ChangeStream
+			seg.Round = streamers.RoundUnknown
+			seg.Size = int64(len(s.changePayload))
+		}
+
 		seg.Unrecorded = s.unrecorded
 
 		if s.fromManifest {
@@ -227,6 +246,10 @@ func (s *stubStreamer) OpenSegment(
 
 	if s.openFunc != nil {
 		return s.openFunc(seg.Path)
+	}
+
+	if s.changeSegments > 0 && seg.Stream == streamers.ChangeStream {
+		return io.NopCloser(bytes.NewReader(s.changePayload)), nil
 	}
 
 	return io.NopCloser(bytes.NewReader(s.payload)), nil
@@ -295,6 +318,114 @@ func TestSegValidator_ValidateReadableBackup(t *testing.T) {
 
 	assert.EqualValues(t, segments, report.TotalRecords)
 	assert.EqualValues(t, segments*fixtureRecordBytes, report.TotalBytes)
+}
+
+func TestSegValidator_RecordsPerStreamAndRound(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		streamKind     streamers.Stream
+		round          streamers.Round
+		segments       int
+		changeSegments int
+		// changeSkipped makes the streamer skip the change stream, as it does
+		// for a fuzzy backup.
+		changeSkipped    bool
+		unrecorded       bool
+		wantBase         int64
+		wantIncremental  int64
+		wantUnclassified int64
+		wantChange       int64
+		wantUnrecorded   int64
+	}{
+		{
+			name:       "base round",
+			streamKind: streamers.QueryStream,
+			round:      streamers.RoundBase,
+			segments:   3,
+			wantBase:   3,
+		},
+		{
+			name:            "incremental round",
+			streamKind:      streamers.QueryStream,
+			round:           streamers.RoundIncremental,
+			segments:        2,
+			wantIncremental: 2,
+		},
+		{
+			name:             "round unknown",
+			streamKind:       streamers.QueryStream,
+			segments:         2,
+			wantUnclassified: 2,
+		},
+		{
+			name:       "change stream only",
+			streamKind: streamers.ChangeStream,
+			segments:   2,
+			wantChange: 2,
+		},
+		{
+			name:           "both streams",
+			streamKind:     streamers.QueryStream,
+			round:          streamers.RoundBase,
+			segments:       5,
+			changeSegments: 2,
+			wantBase:       3,
+			wantChange:     2,
+		},
+		{
+			name:          "fuzzy backup skips change stream",
+			streamKind:    streamers.QueryStream,
+			round:         streamers.RoundBase,
+			segments:      3,
+			changeSkipped: true,
+			wantBase:      3,
+		},
+		{
+			name:             "unrecorded segments",
+			streamKind:       streamers.QueryStream,
+			segments:         4,
+			changeSegments:   1,
+			unrecorded:       true,
+			wantUnclassified: 3,
+			wantChange:       1,
+			wantUnrecorded:   4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			payload := decodeSegmentHex(t, fixtureSegmentHex)
+			if tt.streamKind == streamers.ChangeStream {
+				payload = decodeSegmentHex(t, fixtureChangeSegmentHex)
+			}
+
+			streamer := newStubStreamer(payload, tt.segments)
+			streamer.streamKind = tt.streamKind
+			streamer.round = tt.round
+			streamer.changeSegments = tt.changeSegments
+			streamer.changePayload = decodeSegmentHex(t, fixtureChangeSegmentHex)
+			streamer.stats.ChangeStreamSkipped = tt.changeSkipped
+			streamer.unrecorded = tt.unrecorded
+
+			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
+			require.NoError(t, err)
+			require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+
+			assert.Equal(t, tt.wantBase, report.BaseRoundRecords)
+			assert.Equal(t, tt.wantIncremental, report.IncrementalRoundRecords)
+			assert.Equal(t, tt.wantUnclassified, report.UnclassifiedRecords)
+			assert.Equal(t, tt.wantChange, report.ChangeStreamRecords)
+			assert.Equal(t,
+				tt.wantBase+tt.wantIncremental+tt.wantUnclassified+tt.wantChange,
+				report.TotalRecords)
+			assert.Equal(t, tt.wantUnrecorded, report.Manifests.UnrecordedRecords)
+			assert.Equal(t, tt.changeSkipped, report.Commit.ChangeStreamSkipped)
+		})
+	}
 }
 
 func TestSegValidator_UnrestorableSegmentIsRefused(t *testing.T) {

@@ -406,6 +406,11 @@ type collector struct {
 	missingSegments  atomic.Int64
 	manifestProblems atomic.Int64
 	records          atomic.Int64
+	baseRecords      atomic.Int64
+	incrRecords      atomic.Int64
+	unclassified     atomic.Int64
+	changeRecords    atomic.Int64
+	unrecordedRecs   atomic.Int64
 	parsedBytes      atomic.Int64
 }
 
@@ -419,6 +424,9 @@ func newCollector(maxIssues int) *collector {
 func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err error) {
 	c.checkedSegments.Add(1)
 	c.records.Add(int64(stats.RecordCount))
+
+	c.addRecords(seg, int64(stats.RecordCount))
+
 	c.parsedBytes.Add(int64(stats.ByteCount))
 
 	if seg.Manifest != "" {
@@ -426,6 +434,7 @@ func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err 
 	}
 
 	if seg.Unrecorded {
+		c.unrecordedRecs.Add(int64(stats.RecordCount))
 		c.addUnrecorded(seg)
 	}
 
@@ -451,6 +460,21 @@ func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err 
 
 	if len(c.issues) < c.maxIssues {
 		c.issues = append(c.issues, newIssue(seg, err))
+	}
+}
+
+// addRecords counts the records read from one segment under the stream and the
+// round that wrote them.
+func (c *collector) addRecords(seg *streamers.Segment, records int64) {
+	switch {
+	case seg.Stream == streamers.ChangeStream:
+		c.changeRecords.Add(records)
+	case seg.Round == streamers.RoundBase:
+		c.baseRecords.Add(records)
+	case seg.Round == streamers.RoundIncremental:
+		c.incrRecords.Add(records)
+	default:
+		c.unclassified.Add(records)
 	}
 }
 
@@ -528,6 +552,12 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 		InvalidSegments: invalid,
 		TotalRecords:    c.records.Load(),
 		TotalBytes:      c.parsedBytes.Load(),
+
+		BaseRoundRecords:        c.baseRecords.Load(),
+		IncrementalRoundRecords: c.incrRecords.Load(),
+		UnclassifiedRecords:     c.unclassified.Load(),
+		ChangeStreamRecords:     c.changeRecords.Load(),
+
 		Commit:          commitReport(streamed),
 		EmptyNamespaces: streamed.EmptyNamespaces,
 		Manifests: models.ManifestReport{
@@ -538,6 +568,8 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 			CheckedSegments: c.recordedSegments.Load(),
 			MissingSegments: c.missingSegments.Load(),
 			Unrecorded:      c.unrecordedCount.Load(),
+
+			UnrecordedRecords: c.unrecordedRecs.Load(),
 
 			UnrecordedExamples: c.unrecorded,
 

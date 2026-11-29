@@ -51,7 +51,35 @@ type ValidationReport struct {
 	// InvalidSegments is the number of segments that failed to parse.
 	InvalidSegments int64
 	// TotalRecords is the number of records read across all checked segments.
+	// It is the sum of BaseRoundRecords, IncrementalRoundRecords,
+	// UnclassifiedRecords and ChangeStreamRecords, and it is not the number of
+	// records the namespace held: the incremental round and the change stream
+	// save again records the base round saved, and a restore keeps one copy of
+	// each.
 	TotalRecords int64
+	// BaseRoundRecords is the number of records read from checked segments of
+	// the base round of the query stream, which reads every record of the
+	// namespace once. It is close to the number of records the namespace held
+	// when the backup started, and exact when no write overlapped the backup.
+	BaseRoundRecords int64
+	// IncrementalRoundRecords is the number of records read from checked
+	// segments of the incremental round of the query stream, a second scan
+	// keeping the records updated at or after the backup start less the
+	// cluster clock skew. A record written shortly before or while the backup
+	// ran is in both rounds, so these records may duplicate base round ones.
+	IncrementalRoundRecords int64
+	// UnclassifiedRecords is the number of records read from checked query
+	// stream segments whose round cannot be told: segments no manifest names,
+	// and segments of a manifest that does not record the count of its
+	// incremental round, or whose segments do not add up to it.
+	UnclassifiedRecords int64
+	// ChangeStreamRecords is the number of records read from checked change
+	// stream segments, the writes recorded while the backup was running. They
+	// may duplicate query stream records. It is zero for a backup validated for
+	// a fuzzy restore, which never reads the change stream:
+	// Commit.ChangeStreamSkipped tells that case apart from a change stream
+	// that holds no records.
+	ChangeStreamRecords int64
 	// TotalBytes is the number of record bytes parsed, segment frames excluded.
 	TotalBytes int64
 }
@@ -112,6 +140,12 @@ type ManifestReport struct {
 	// manifest that never made it. They are reported rather than counted as
 	// problems, because a backup can hold them and still restore.
 	Unrecorded int64
+	// UnrecordedRecords is the number of records read from the unrecorded
+	// segments. A restore does not apply them, yet they are counted in
+	// TotalRecords like any other, in UnclassifiedRecords for the query stream
+	// and in ChangeStreamRecords for the change stream, so this is how many of
+	// the records read a restore leaves out.
+	UnrecordedRecords int64
 	// UnrecordedExamples names some of them, capped like the issue lists.
 	UnrecordedExamples []string
 	// Problems is the total number of things wrong: unreadable manifests,

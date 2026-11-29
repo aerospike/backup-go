@@ -406,7 +406,9 @@ type collector struct {
 	missingSegments  atomic.Int64
 	manifestProblems atomic.Int64
 	records          atomic.Int64
-	queryRecords     atomic.Int64
+	baseRecords      atomic.Int64
+	incrRecords      atomic.Int64
+	unclassified     atomic.Int64
 	changeRecords    atomic.Int64
 	unrecordedRecs   atomic.Int64
 	parsedBytes      atomic.Int64
@@ -423,12 +425,7 @@ func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err 
 	c.checkedSegments.Add(1)
 	c.records.Add(int64(stats.RecordCount))
 
-	switch seg.Stream {
-	case streamers.QueryStream:
-		c.queryRecords.Add(int64(stats.RecordCount))
-	case streamers.ChangeStream:
-		c.changeRecords.Add(int64(stats.RecordCount))
-	}
+	c.addRecords(seg, int64(stats.RecordCount))
 
 	c.parsedBytes.Add(int64(stats.ByteCount))
 
@@ -463,6 +460,21 @@ func (c *collector) addSegment(seg *streamers.Segment, stats segment.Stats, err 
 
 	if len(c.issues) < c.maxIssues {
 		c.issues = append(c.issues, newIssue(seg, err))
+	}
+}
+
+// addRecords counts the records read from one segment under the stream and the
+// round that wrote them.
+func (c *collector) addRecords(seg *streamers.Segment, records int64) {
+	switch {
+	case seg.Stream == streamers.ChangeStream:
+		c.changeRecords.Add(records)
+	case seg.Round == streamers.RoundBase:
+		c.baseRecords.Add(records)
+	case seg.Round == streamers.RoundIncremental:
+		c.incrRecords.Add(records)
+	default:
+		c.unclassified.Add(records)
 	}
 }
 
@@ -541,8 +553,10 @@ func (c *collector) report(backupID string, streamed *streamers.Stats) *models.V
 		TotalRecords:    c.records.Load(),
 		TotalBytes:      c.parsedBytes.Load(),
 
-		QueryStreamRecords:  c.queryRecords.Load(),
-		ChangeStreamRecords: c.changeRecords.Load(),
+		BaseRoundRecords:        c.baseRecords.Load(),
+		IncrementalRoundRecords: c.incrRecords.Load(),
+		UnclassifiedRecords:     c.unclassified.Load(),
+		ChangeStreamRecords:     c.changeRecords.Load(),
 
 		Commit:          commitReport(streamed),
 		EmptyNamespaces: streamed.EmptyNamespaces,

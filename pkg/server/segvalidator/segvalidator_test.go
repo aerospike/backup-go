@@ -153,6 +153,8 @@ type stubStreamer struct {
 	// changePayload is what a change stream segment holds when
 	// changeSegments is set.
 	changePayload []byte
+	// round is the round every query stream segment belongs to.
+	round streamers.Round
 	// pathOf names the nth segment.
 	pathOf func(n int) string
 	// manifestOf names the manifest the nth segment came from, when
@@ -201,8 +203,13 @@ func (s *stubStreamer) stream(ctx context.Context, count int, out chan<- streame
 			Size:      int64(len(s.payload)),
 		}
 
+		if seg.Stream == streamers.QueryStream {
+			seg.Round = s.round
+		}
+
 		if i >= count-s.changeSegments {
 			seg.Stream = streamers.ChangeStream
+			seg.Round = streamers.RoundUnknown
 			seg.Size = int64(len(s.changePayload))
 		}
 
@@ -313,27 +320,44 @@ func TestSegValidator_ValidateReadableBackup(t *testing.T) {
 	assert.EqualValues(t, segments*fixtureRecordBytes, report.TotalBytes)
 }
 
-func TestSegValidator_RecordsPerStream(t *testing.T) {
+func TestSegValidator_RecordsPerStreamAndRound(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name           string
 		streamKind     streamers.Stream
+		round          streamers.Round
 		segments       int
 		changeSegments int
 		// changeSkipped makes the streamer skip the change stream, as it does
 		// for a fuzzy backup.
-		changeSkipped  bool
-		unrecorded     bool
-		wantQuery      int64
-		wantChange     int64
-		wantUnrecorded int64
+		changeSkipped    bool
+		unrecorded       bool
+		wantBase         int64
+		wantIncremental  int64
+		wantUnclassified int64
+		wantChange       int64
+		wantUnrecorded   int64
 	}{
 		{
-			name:       "query stream only",
+			name:       "base round",
 			streamKind: streamers.QueryStream,
+			round:      streamers.RoundBase,
 			segments:   3,
-			wantQuery:  3,
+			wantBase:   3,
+		},
+		{
+			name:            "incremental round",
+			streamKind:      streamers.QueryStream,
+			round:           streamers.RoundIncremental,
+			segments:        2,
+			wantIncremental: 2,
+		},
+		{
+			name:             "round unknown",
+			streamKind:       streamers.QueryStream,
+			segments:         2,
+			wantUnclassified: 2,
 		},
 		{
 			name:       "change stream only",
@@ -344,27 +368,29 @@ func TestSegValidator_RecordsPerStream(t *testing.T) {
 		{
 			name:           "both streams",
 			streamKind:     streamers.QueryStream,
+			round:          streamers.RoundBase,
 			segments:       5,
 			changeSegments: 2,
-			wantQuery:      3,
+			wantBase:       3,
 			wantChange:     2,
 		},
 		{
 			name:          "fuzzy backup skips change stream",
 			streamKind:    streamers.QueryStream,
+			round:         streamers.RoundBase,
 			segments:      3,
 			changeSkipped: true,
-			wantQuery:     3,
+			wantBase:      3,
 		},
 		{
-			name:           "unrecorded segments",
-			streamKind:     streamers.QueryStream,
-			segments:       4,
-			changeSegments: 1,
-			unrecorded:     true,
-			wantQuery:      3,
-			wantChange:     1,
-			wantUnrecorded: 4,
+			name:             "unrecorded segments",
+			streamKind:       streamers.QueryStream,
+			segments:         4,
+			changeSegments:   1,
+			unrecorded:       true,
+			wantUnclassified: 3,
+			wantChange:       1,
+			wantUnrecorded:   4,
 		},
 	}
 
@@ -379,6 +405,7 @@ func TestSegValidator_RecordsPerStream(t *testing.T) {
 
 			streamer := newStubStreamer(payload, tt.segments)
 			streamer.streamKind = tt.streamKind
+			streamer.round = tt.round
 			streamer.changeSegments = tt.changeSegments
 			streamer.changePayload = decodeSegmentHex(t, fixtureChangeSegmentHex)
 			streamer.stats.ChangeStreamSkipped = tt.changeSkipped
@@ -388,9 +415,13 @@ func TestSegValidator_RecordsPerStream(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, report.Failed(), msgValidateIssues, report.Issues)
 
-			assert.Equal(t, tt.wantQuery, report.QueryStreamRecords)
+			assert.Equal(t, tt.wantBase, report.BaseRoundRecords)
+			assert.Equal(t, tt.wantIncremental, report.IncrementalRoundRecords)
+			assert.Equal(t, tt.wantUnclassified, report.UnclassifiedRecords)
 			assert.Equal(t, tt.wantChange, report.ChangeStreamRecords)
-			assert.Equal(t, tt.wantQuery+tt.wantChange, report.TotalRecords)
+			assert.Equal(t,
+				tt.wantBase+tt.wantIncremental+tt.wantUnclassified+tt.wantChange,
+				report.TotalRecords)
 			assert.Equal(t, tt.wantUnrecorded, report.Manifests.UnrecordedRecords)
 			assert.Equal(t, tt.changeSkipped, report.Commit.ChangeStreamSkipped)
 		})

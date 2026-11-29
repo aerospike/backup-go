@@ -69,6 +69,9 @@ type Segment struct {
 	Namespace string
 	// Stream is the stream the segment was written by.
 	Stream Stream
+	// Round is the round of the query stream the segment was written by, or
+	// RoundUnknown when it cannot be told.
+	Round Round
 	// Path locates the segment from the root of the storage.
 	Path string
 	// Manifest locates the manifest that named this segment, and is empty for a
@@ -501,9 +504,18 @@ func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *rec
 	}
 	defer body.Close()
 
-	var sent int64
+	var (
+		sent     int64
+		splitter *roundSplitter[Segment]
+	)
 
 	header := manifestHeader{Namespace: u.namespace}
+
+	sendRound := func(seg Segment, round Round) error {
+		seg.Round = round
+
+		return send(ctx, out, seg)
+	}
 
 	err = decodeManifest(body, &header, func(recorded manifestSegment) error {
 		seg, err := u.segmentOfRecord(m, header, recorded)
@@ -519,8 +531,27 @@ func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *rec
 		// held against once they have all been read.
 		rec.add(path.Dir(seg.Path), m.Path)
 
-		return send(ctx, out, seg)
+		if u.stream != QueryStream {
+			return send(ctx, out, seg)
+		}
+
+		// A manifest records its counts before its segments, so they are
+		// known by the time the first segment is met.
+		if splitter == nil {
+			splitter = newRoundSplitter(header.IncrRecords, sendRound)
+		}
+
+		return splitter.push(seg, seg.RecordCount)
 	})
+
+	// The segments held back to tell the rounds apart are sent whatever became
+	// of the manifest, as every segment met before a failure is.
+	if splitter != nil {
+		if ferr := splitter.finish(err == nil); ferr != nil && err == nil {
+			err = ferr
+		}
+	}
+
 	if err != nil {
 		return sent, err
 	}

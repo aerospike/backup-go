@@ -19,9 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/io/storage/common"
+	"github.com/aerospike/backup-go/models"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -89,6 +92,10 @@ func (c *limitedS3) GetObject(ctx context.Context, in *s3.GetObjectInput, opts .
 type s3Store struct {
 	client S3API
 	bucket string
+	// retry is what a download broken off is retried by, resumed where it
+	// broke off, and logger is what the retries are logged to.
+	retry  *models.RetryPolicy
+	logger *slog.Logger
 }
 
 // listLevel walks one level of the key tree with a delimiter listing, which
@@ -146,7 +153,7 @@ func (s *s3Store) listLevel(ctx context.Context, dir string, fn func(levelEntry)
 // limited returns the bucket, sending no more requests at once than limit lets
 // it.
 func (s *s3Store) limited(limit *limiter) store {
-	return &s3Store{client: &limitedS3{api: s.client, limit: limit}, bucket: s.bucket}
+	return &s3Store{client: &limitedS3{api: s.client, limit: limit}, bucket: s.bucket, retry: s.retry, logger: s.logger}
 }
 
 // listPaths pages through everything below dir. A listing describes every
@@ -192,7 +199,16 @@ func (s *s3Store) listFiles(ctx context.Context, dir string, fn func(file) error
 	return nil
 }
 
-// open downloads one object.
+// withRetry returns the store retrying the downloads it serves by policy.
+func (s *s3Store) withRetry(policy *models.RetryPolicy, logger *slog.Logger) store {
+	return &s3Store{client: s.client, bucket: s.bucket, retry: policy, logger: logger}
+}
+
+// open downloads one object. A download the storage breaks off is retried by
+// the retry policy of the store, resumed from where it broke off with a range
+// request for the same version of the object, the way the readers of
+// io/storage do; the request itself is retried by the client. A read that
+// still fails is an errclass.ErrStorage.
 func (s *s3Store) open(ctx context.Context, key string) (io.ReadCloser, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -206,7 +222,95 @@ func (s *s3Store) open(ctx context.Context, key string) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("%w: get object %s: %w", errclass.ErrStorage, key, err)
 	}
 
+	// A download of an unknown size cannot be resumed, nor one of an unknown
+	// version, which could be resumed from another one; they are read as they
+	// are.
+	if out.ContentLength == nil {
+		return newStorageBody(out.Body, key, unknownSize), nil
+	}
+
+	size := *out.ContentLength
+
+	if s.retry == nil || out.ETag == nil {
+		return newStorageBody(out.Body, key, size), nil
+	}
+
+	object := &s3Object{store: s, key: key, etag: out.ETag, size: size, first: out.Body}
+
+	body, err := common.NewRetryableReader(ctx, object, s.retry, s.logger)
+	if err != nil {
+		_ = out.Body.Close()
+
+		return nil, fmt.Errorf("%w: open %s: %w", errclass.ErrStorage, key, err)
+	}
+
+	return newStorageBody(body, key, size), nil
+}
+
+// s3Object is one object being downloaded, what a retried download resumes
+// from. Its size is the one its first download reported, which is the size of
+// the object, so nothing but a HEAD-less GET is sent to open it.
+type s3Object struct {
+	store *s3Store
+	key   string
+	// etag pins the version of the object the download started on, so a
+	// resumed download never splices two versions together.
+	etag *string
+	size int64
+	// first is the body of the first download, handed over by the first
+	// OpenRange.
+	first io.ReadCloser
+}
+
+// OpenRange downloads the object from offset to its end.
+func (o *s3Object) OpenRange(ctx context.Context, offset, _ int64) (io.ReadCloser, error) {
+	if offset == 0 && o.first != nil {
+		body := o.first
+		o.first = nil
+
+		return body, nil
+	}
+
+	out, err := o.store.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:  aws.String(o.store.bucket),
+		Key:     aws.String(o.key),
+		Range:   aws.String(fmt.Sprintf("bytes=%d-", offset)),
+		IfMatch: o.etag,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: get object %s from %d: %w", errclass.ErrStorage, o.key, offset, err)
+	}
+
+	// A storage that served anything but the rest of the object, such as the
+	// whole of it for a range it ignored, would splice it into the download.
+	if !o.servesFrom(out, offset) {
+		_ = out.Body.Close()
+
+		return nil, fmt.Errorf("%w: get object %s from %d: the storage served another range",
+			errclass.ErrStorage, o.key, offset)
+	}
+
 	return out.Body, nil
+}
+
+// servesFrom reports whether a download is the rest of the object from offset,
+// as its Content-Range, or failing that its length, tells.
+func (o *s3Object) servesFrom(out *s3.GetObjectOutput, offset int64) bool {
+	if out.ContentRange != nil {
+		return strings.HasPrefix(*out.ContentRange, fmt.Sprintf("bytes %d-", offset))
+	}
+
+	return out.ContentLength != nil && *out.ContentLength == o.size-offset
+}
+
+// GetSize returns the size of the object.
+func (o *s3Object) GetSize() int64 {
+	return o.size
+}
+
+// GetInfo describes the object in the logs of its retries.
+func (o *s3Object) GetInfo() string {
+	return o.store.bucket + ":" + o.key
 }
 
 // isNotFound reports whether an S3 error means the object is not there, as

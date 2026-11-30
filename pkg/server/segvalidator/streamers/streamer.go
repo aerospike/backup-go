@@ -25,14 +25,14 @@
 // is consumed page by page instead of being collected, and a sample is drawn
 // from the manifests of a stream, which name a partition worth of segments per
 // download, rather than from the segments themselves. The only thing this
-// package ever transfers is the manifests it samples from and the segments a
-// caller asks it to open.
+// package ever transfers is the commit record, the manifests, which every run
+// reads to count the records of the backup, and the segments a caller asks it
+// to open.
 package streamers
 
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,6 +43,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/aerospike/backup-go/models"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/segment"
 	"golang.org/x/sync/errgroup"
 )
@@ -55,12 +56,12 @@ const (
 	// sample is drawn from the files scanned, so this is what keeps sampling a
 	// bounded amount of work on a directory of any size.
 	defaultScanLimit = 100_000
-	// maxManifestIssues is the number of unusable manifests a run describes
-	// before it starts counting them only.
-	maxManifestIssues = 100
 	// maxLooseSegments is the number of segments a data directory may hold
 	// outside of its partitions before it is walked as one directory instead.
 	maxLooseSegments = 4096
+	// maxSegmentRecords bounds the records a segment can hold: every record
+	// takes at least a byte of the largest segment the server restores.
+	maxSegmentRecords = segment.MaxSegmentSize
 )
 
 // Segment locates one segment of a backup and says how big it is meant to be.
@@ -121,32 +122,47 @@ func (s *Segment) Partition() (id int, ok bool) {
 	return partitionOfDir(s.Path)
 }
 
-// ManifestIssue describes a manifest a run could not sample from.
-type ManifestIssue struct {
-	// Err is the reason the manifest was not usable.
-	Err error
-	// Namespace is the namespace the manifest belongs to.
-	Namespace string
-	// Path locates the manifest.
-	Path string
+// ManifestRecords is the number of records the manifests a restore reads
+// record, by the stream and the round that wrote them. Nothing is downloaded but
+// the manifests to count them.
+type ManifestRecords struct {
+	// BaseRound is the number of records of the base round of the query
+	// stream: the record_count of the segments of that round.
+	BaseRound int64
+	// IncrementalRound is the number of records of the incremental round of
+	// the query stream: the record_count of the segments of that round.
+	IncrementalRound int64
+	// Unclassified is the number of records of the query stream segments whose
+	// round cannot be told, see RoundUnknown.
+	Unclassified int64
+	// ChangeStream is the number of records of the change stream: the
+	// num_records of the manifest of every node a restore reads.
+	ChangeStream int64
 }
 
-// Stats is what a run learned about the backup on its way. A sampled run does
-// not enumerate the backup, so these numbers describe what it looked at, never
-// what the backup holds.
+// Total is the sum of the records of both streams.
+func (r ManifestRecords) Total() int64 {
+	return r.BaseRound + r.IncrementalRound + r.Unclassified + r.ChangeStream
+}
+
+// Stats is what a run learned about the backup on its way. Every run lists and
+// reads every manifest a restore reads, a sampled run to count their records,
+// so what is learned of the manifests describes the whole backup either way:
+// ManifestsFound, ManifestsRead, ManifestIssues, ManifestsSuperseded,
+// EmptyNamespaces and ManifestRecords. Segments and Named describe the segments
+// the run named, which for a sampled run is the sample.
 type Stats struct {
-	// ManifestIssues describes the manifests that could not be used, capped at
-	// maxManifestIssues. ManifestsFailed counts them all.
-	ManifestIssues []ManifestIssue
 	// Namespaces is the number of namespaces the backup holds.
 	Namespaces int64
 	// ManifestsFound is the number of manifests the run listed.
 	ManifestsFound int64
-	// ManifestsRead is the number of manifests the run downloaded and sampled
-	// segments from.
+	// ManifestsRead is the number of manifests the run read whole.
 	ManifestsRead int64
-	// ManifestsFailed is the number of manifests that could not be used.
-	ManifestsFailed int64
+	// ManifestIssues is the number of manifest issues the run met, each of
+	// which was handed to Handlers.Issue. Most are about one manifest, some
+	// about a stream as a whole, such as a namespace without query stream
+	// manifests or a change stream of more nodes than the server restores.
+	ManifestIssues int64
 	// Segments is the number of segments the run named to its caller.
 	Segments int64
 	// Named tells that the run named every segment it is going to name, so
@@ -183,12 +199,23 @@ type Stats struct {
 	// a restore starts at all, and whether the change stream is part of it.
 	Commit CommitRecord
 	// EmptyNamespaces are the namespaces a restore finds no query stream
-	// manifest for, sorted. Only a run over every segment lists the manifests
-	// in full, so a sampled run leaves it empty.
+	// manifest for, sorted. A sampled run tells them too, once it has listed
+	// every manifest.
 	EmptyNamespaces []string
 	// ChangeStreamSkipped tells that the change stream was not read, because
 	// the backup is fuzzy and a restore never reads it.
 	ChangeStreamSkipped bool
+	// ManifestRecords is the number of records the manifests a restore reads
+	// record, counted so far. Both ways of streaming read every such manifest
+	// to count them, a sampled run included, so it is the total of the backup
+	// once the run is over.
+	ManifestRecords ManifestRecords
+	// ManifestRecordsPartial tells that ManifestRecords is short of the
+	// records the backup holds: a manifest a restore reads is broken, records
+	// no count, or one no segment can hold, or the segments of a stream are
+	// found in its data directories while no manifest records any of them. A
+	// storage failing to serve the manifests fails the run instead.
+	ManifestRecordsPartial bool
 }
 
 // Streamer streams the segments of one backup out of the storage holding it.
@@ -211,6 +238,12 @@ type Streamer struct {
 	dir     string
 	stats   stats
 	options Options
+	// sink passes what the run going on learns to its handlers. It is set as
+	// a run starts, before any goroutine of the run does, and cleared once
+	// every goroutine of the run is over. running tells that a run goes on,
+	// which is one at a time.
+	sink    *runSink
+	running atomic.Bool
 }
 
 // Options are the settings of a Streamer.
@@ -223,6 +256,8 @@ type Options struct {
 	scanLimit int
 	// seed is what the sampling draws its randomness from.
 	seed uint64
+	// retryPolicy is what a download the storage breaks off is retried by.
+	retryPolicy *models.RetryPolicy
 }
 
 // Option configures a Streamer.
@@ -262,14 +297,27 @@ func WithConcurrency(n int) Option {
 	}
 }
 
-// WithScanLimit sets how many files a single listing looks at while sampling. A
-// sample is drawn from the files scanned, so a higher limit spreads it wider
-// and costs more listing requests. Values below one are ignored.
+// WithScanLimit sets how many files a single listing the sample is drawn from
+// looks at. A sample is drawn from the files scanned, so a higher limit spreads
+// it wider and costs more listing requests. It does not bound the listing that
+// counts the records of every manifest. Values below one are ignored.
 func WithScanLimit(n int) Option {
 	return func(s *Streamer) {
 		if n > 0 {
 			s.options.scanLimit = n
 		}
+	}
+}
+
+// WithRetryPolicy sets how a download of a segment or a manifest from an object
+// storage the storage breaks off is retried: resumed from where it broke off,
+// as the readers of io/storage do. The request starting a download is retried
+// by the client the streamer was created with. A download that still fails is
+// an errclass.ErrStorage, which stops a run: the backup cannot be read. By
+// default models.NewDefaultRetryPolicy is used; nil retries nothing.
+func WithRetryPolicy(policy *models.RetryPolicy) Option {
+	return func(s *Streamer) {
+		s.options.retryPolicy = policy
 	}
 }
 
@@ -295,6 +343,7 @@ func newStreamer(st store, backupID string, opts ...Option) (*Streamer, error) {
 		options: Options{
 			concurrency: defaultConcurrency,
 			scanLimit:   defaultScanLimit,
+			retryPolicy: models.NewDefaultRetryPolicy(),
 			//nolint:gosec // Sampling does not need a cryptographic source.
 			seed: rand.Uint64(),
 		},
@@ -302,6 +351,17 @@ func newStreamer(st store, backupID string, opts ...Option) (*Streamer, error) {
 
 	for _, opt := range opts {
 		opt(s)
+	}
+
+	if err := s.options.retryPolicy.Validate(); err != nil {
+		return nil, err
+	}
+
+	// A storage that cannot retry its downloads is one where nothing breaks
+	// them off, such as a local directory.
+	if rs, ok := st.(retrier); ok {
+		st = rs.withRetry(s.options.retryPolicy, s.logger)
+		s.segments = st
 	}
 
 	// Every request but a segment download shares one limit, so the listings
@@ -369,9 +429,28 @@ func (s *Streamer) OpenSegment(ctx context.Context, seg *Segment) (io.ReadCloser
 // manifest is walked as it arrives. The work of one stream runs in parallel and
 // a slow consumer throttles it, so a backup of any size is walked at the speed
 // it is checked and never piles up in memory.
-func (s *Streamer) StreamAll(ctx context.Context, out chan<- Segment) error {
-	s.stats.reset()
+//
+// What the run learns on its way is handed to handlers as it is learned: every
+// manifest issue, counted in Stats.ManifestIssues, the commit record, and every
+// change stream manifest read whole. The run stops on the first error a
+// handler returns, and returns it.
+//
+// A streamer serves one run at a time; a run started while another goes on
+// fails with ErrRunning and closes out.
+func (s *Streamer) StreamAll(ctx context.Context, out chan<- Segment, handlers Handlers) error {
+	ctx, end, err := s.startRun(ctx, handlers)
+	if err != nil {
+		close(out)
 
+		return err
+	}
+	defer end()
+
+	return s.runErr(s.streamAll(ctx, out))
+}
+
+// streamAll is StreamAll once the run is started.
+func (s *Streamer) streamAll(ctx context.Context, out chan<- Segment) error {
 	closeOut := sync.OnceFunc(func() { close(out) })
 	defer closeOut()
 
@@ -444,7 +523,7 @@ func (s *Streamer) checkEmptyNamespaces(namespaces []string) {
 	}
 
 	for _, namespace := range empty {
-		s.stats.addManifestIssue(namespace, s.queryManifestDir(namespace),
+		s.reportIssue(QueryStream, namespace, s.queryManifestDir(namespace),
 			fmt.Errorf("%w: %s", ErrNoQueryManifests, namespace))
 	}
 }
@@ -470,7 +549,7 @@ func (s *Streamer) countQueryManifest(u *unit, m file) {
 	}
 
 	if n := s.stats.addQueryManifest(u.namespace, partition); n == maxManifestsPerPartition+1 {
-		s.stats.addManifestIssue(u.namespace, m.Path,
+		s.reportIssue(u.stream, u.namespace, m.Path,
 			fmt.Errorf("%w: partition %d has more than %d manifests, the server restores at most %d",
 				ErrManifestUnusable, partition, maxManifestsPerPartition, maxManifestsPerPartition))
 	}
@@ -516,7 +595,7 @@ func (s *Streamer) streamManifests(ctx context.Context, u *unit, rec *recorded, 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.options.concurrency)
 
-	listErr := s.listManifests(ctx, u, 0, func(f file) error {
+	listErr := s.listManifests(ctx, u, 0, true, func(f file) error {
 		if u.stream == QueryStream {
 			s.countQueryManifest(u, f)
 		}
@@ -560,75 +639,45 @@ func (s *Streamer) streamManifests(ctx context.Context, u *unit, rec *recorded, 
 	return recorded.Load(), nil
 }
 
-// streamManifest reads one manifest and sends the segments it records.
-//
-// The segments are sent as the manifest is walked, so a manifest recording a
-// million of them costs one of them in memory. That is also why what a manifest
-// says about itself is taken as it is met: a manifest records its namespace and
-// how it checksummed its segments before recording the segments themselves,
-// and a segment met before them is described by the little that is known.
+// streamManifest reads one manifest and sends the segments it records, as it
+// walks the manifest, counting the records it records.
 func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *recorded, out chan<- Segment,
-) (int64, error) {
+) (sent int64, err error) {
 	if err := u.checkManifestName(m); err != nil {
 		return 0, err
 	}
 
-	body, err := s.store.open(ctx, m.Path)
-	if err != nil {
-		return 0, err
-	}
-	defer body.Close()
-
-	var (
-		sent     int64
-		splitter *roundSplitter[Segment]
-	)
-
-	header := manifestHeader{Namespace: u.namespace}
-
-	sendRound := func(seg Segment, round Round) error {
-		seg.Round = round
-
-		return send(ctx, out, seg)
-	}
-
-	err = decodeManifest(body, &header, func(recorded manifestSegment) error {
-		seg, err := u.segmentOfRecord(m, header, recorded)
+	// A manifest a restore reads that could not be read whole leaves the
+	// records it counts short. One the server skips by its name is not part
+	// of them.
+	defer func() {
 		if err != nil {
-			return err
+			s.stats.recordsPartial.Store(true)
 		}
+	}()
 
+	header, sent, err := s.walkManifest(ctx, u, m, func(recorded manifestSegment, seg Segment, round Round) error {
 		s.stats.segments.Add(1)
-
-		sent++
 
 		// What the manifests recorded of a directory is what the storage is
 		// held against once they have all been read.
 		rec.add(path.Dir(seg.Path), m.Path)
 
-		if u.stream != QueryStream {
-			return send(ctx, out, seg)
+		if u.stream == QueryStream {
+			s.stats.addQueryRecords(round, recorded.RecordCount)
 		}
 
-		// A manifest records its counts before its segments, so they are
-		// known by the time the first segment is met.
-		if splitter == nil {
-			splitter = newRoundSplitter(header.IncrRecords, sendRound)
-		}
+		seg.Round = round
 
-		return splitter.push(seg, seg.RecordCount)
+		return send(ctx, out, seg)
 	})
-
-	// The segments held back to tell the rounds apart are sent whatever became
-	// of the manifest, as every segment met before a failure is.
-	if splitter != nil {
-		if ferr := splitter.finish(err == nil); ferr != nil && err == nil {
-			err = ferr
-		}
-	}
-
 	if err != nil {
 		return sent, err
+	}
+
+	if u.stream == ChangeStream {
+		s.stats.addChangeRecords(header.Records, sent)
+		s.reportChangeManifest(u, m, &header, sent)
 	}
 
 	return sent, nil
@@ -636,13 +685,14 @@ func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *rec
 
 // manifestFailed records a manifest that could not be read. A broken manifest
 // is something to report, not a reason to stop: the rest of the backup is still
-// worth checking.
+// worth checking. A failure of the storage, or of a read the run stopped, is
+// not an issue of the manifest, and is returned, which ends the run.
 func (s *Streamer) manifestFailed(ctx context.Context, u *unit, m file, err error) error {
-	if !errors.Is(err, ErrManifestUnusable) && !errors.Is(err, ErrSegmentMissing) {
+	if !isManifestIssue(ctx, err) {
 		return err
 	}
 
-	s.stats.addManifestIssue(u.namespace, m.Path, err)
+	s.reportIssue(u.stream, u.namespace, m.Path, err)
 
 	s.logger.DebugContext(ctx, "manifest could not be read",
 		slog.String("namespace", u.namespace),
@@ -678,9 +728,7 @@ func (s *Streamer) streamData(ctx context.Context, u *unit, out chan<- Segment) 
 // partitions, which were named while the partitions were.
 func (s *Streamer) streamLoose(ctx context.Context, u *unit, out chan<- Segment) error {
 	for _, f := range u.loose {
-		s.stats.segments.Add(1)
-
-		if err := send(ctx, out, u.segmentOf(f)); err != nil {
+		if err := s.sendListed(ctx, u, f, out); err != nil {
 			return err
 		}
 	}
@@ -697,15 +745,23 @@ func (s *Streamer) streamPartition(ctx context.Context, u *unit, partition strin
 			return nil
 		}
 
-		s.stats.segments.Add(1)
-
-		return send(ctx, out, u.segmentOf(f))
+		return s.sendListed(ctx, u, f, out)
 	})
 	if err != nil {
 		return fmt.Errorf("list segments of %s: %w", dir, err)
 	}
 
 	return nil
+}
+
+// sendListed sends a segment of a unit whose manifests recorded none. Its
+// records are counted by no manifest, so the records the manifests record are
+// short of what the backup holds.
+func (s *Streamer) sendListed(ctx context.Context, u *unit, f file, out chan<- Segment) error {
+	s.stats.segments.Add(1)
+	s.stats.recordsPartial.Store(true)
+
+	return send(ctx, out, u.segmentOf(f))
 }
 
 // unit is the smallest self contained part of a backup: a directory holding the
@@ -821,6 +877,7 @@ func (s *Streamer) restoredUnits(ctx context.Context) (units []unit, namespaces 
 
 	skipChange := commit.Fuzzy()
 	s.stats.setCommit(&commit, skipChange)
+	s.reportCommit(&commit)
 
 	if skipChange {
 		s.logger.InfoContext(ctx, "the backup is fuzzy, its change stream is not validated",
@@ -955,7 +1012,7 @@ func (s *Streamer) newUnit(ctx context.Context, namespace string, stream Stream,
 			// An object storage holds a key with dot segments as it is, and
 			// a directory named after one of them is not a partition: it
 			// would be the data directory, or the unit, once joined.
-			if entry.Name == "." || entry.Name == ".." {
+			if entry.Name == currentDir || entry.Name == parentDir {
 				return nil
 			}
 
@@ -999,7 +1056,6 @@ func (s *Streamer) newUnit(ctx context.Context, namespace string, stream Stream,
 // run, read by Stats at any time, and cleared when the next run starts.
 type stats struct {
 	mu         sync.Mutex
-	issues     []ManifestIssue
 	commit     CommitRecord
 	skipChange bool
 	// queryByNS counts, per namespace, the query stream manifests a restore
@@ -1010,13 +1066,22 @@ type stats struct {
 	changeNodes map[string]int
 	empty       []string
 
-	namespaces      atomic.Int64
-	manifestsFound  atomic.Int64
-	manifestsRead   atomic.Int64
-	manifestsFailed atomic.Int64
-	segments        atomic.Int64
-	unrecorded      atomic.Int64
-	superseded      atomic.Int64
+	namespaces     atomic.Int64
+	manifestsFound atomic.Int64
+	manifestsRead  atomic.Int64
+	manifestIssues atomic.Int64
+	segments       atomic.Int64
+	unrecorded     atomic.Int64
+	superseded     atomic.Int64
+
+	// baseRecords, incrRecords, unclassifiedRecords and changeRecords are what
+	// the manifests a restore reads record, and recordsPartial tells that
+	// some of them could not be counted.
+	baseRecords         atomic.Int64
+	incrRecords         atomic.Int64
+	unclassifiedRecords atomic.Int64
+	changeRecords       atomic.Int64
+	recordsPartial      atomic.Bool
 
 	// named is set once every segment of the run is named.
 	named atomic.Bool
@@ -1039,7 +1104,6 @@ func (s *stats) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.issues = nil
 	s.commit = CommitRecord{}
 	s.skipChange = false
 	s.queryByNS = nil
@@ -1049,14 +1113,52 @@ func (s *stats) reset() {
 	s.countErr = nil
 
 	for _, n := range []*atomic.Int64{
-		&s.namespaces, &s.manifestsFound, &s.manifestsRead, &s.manifestsFailed, &s.segments,
+		&s.namespaces, &s.manifestsFound, &s.manifestsRead, &s.manifestIssues, &s.segments,
 		&s.unrecorded, &s.superseded, &s.segmentsCounted, &s.dirsToCount, &s.dirsCounted,
+		&s.baseRecords, &s.incrRecords, &s.unclassifiedRecords, &s.changeRecords,
 	} {
 		n.Store(0)
 	}
 
 	s.named.Store(false)
 	s.countDone.Store(false)
+	s.recordsPartial.Store(false)
+}
+
+// addQueryRecords counts the records a manifest records for a query stream
+// segment of round. A segment always holds a record, and every record takes a
+// byte of it at least, so a count below one or above the size of the largest
+// segment is a count the manifest does not record, and leaves the records
+// short instead of skewing them.
+func (s *stats) addQueryRecords(round Round, records int64) {
+	if records <= 0 || records > maxSegmentRecords {
+		s.recordsPartial.Store(true)
+
+		return
+	}
+
+	switch round {
+	case RoundBase:
+		s.baseRecords.Add(records)
+	case RoundIncremental:
+		s.incrRecords.Add(records)
+	default:
+		s.unclassifiedRecords.Add(records)
+	}
+}
+
+// addChangeRecords counts the records a change stream manifest records for all
+// of its segments, segments of them, nil when it records no count. A manifest
+// that records no count, a negative one, or more records than its segments can
+// hold, leaves the records short.
+func (s *stats) addChangeRecords(records *int64, segments int64) {
+	if records == nil || *records < 0 || *records > segments*maxSegmentRecords {
+		s.recordsPartial.Store(true)
+
+		return
+	}
+
+	s.changeRecords.Add(*records)
 }
 
 // setCounts records the count of every unit, which the estimate is made of.
@@ -1073,23 +1175,6 @@ func (s *stats) countFailed(err error) {
 	defer s.mu.Unlock()
 
 	s.countErr = err
-}
-
-// addManifestIssue records a manifest that could not be used, describing the
-// first maxManifestIssues of them and counting the rest.
-func (s *stats) addManifestIssue(namespace, manifestPath string, err error) {
-	s.manifestsFailed.Add(1)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.issues) < maxManifestIssues {
-		s.issues = append(s.issues, ManifestIssue{
-			Err:       err,
-			Namespace: namespace,
-			Path:      manifestPath,
-		})
-	}
 }
 
 // queryManifestCount is how many query stream manifests a restore reads for one
@@ -1194,13 +1279,12 @@ func (s *stats) snapshot() Stats {
 	}
 
 	return Stats{
-		ManifestIssues:  slices.Clone(s.issues),
-		Namespaces:      s.namespaces.Load(),
-		ManifestsFound:  s.manifestsFound.Load(),
-		ManifestsRead:   s.manifestsRead.Load(),
-		ManifestsFailed: s.manifestsFailed.Load(),
-		Segments:        s.segments.Load(),
-		Unrecorded:      s.unrecorded.Load(),
+		Namespaces:     s.namespaces.Load(),
+		ManifestsFound: s.manifestsFound.Load(),
+		ManifestsRead:  s.manifestsRead.Load(),
+		ManifestIssues: s.manifestIssues.Load(),
+		Segments:       s.segments.Load(),
+		Unrecorded:     s.unrecorded.Load(),
 
 		Named:              named,
 		SegmentsCounted:    counted,
@@ -1214,5 +1298,13 @@ func (s *stats) snapshot() Stats {
 		Commit:              s.commit,
 		EmptyNamespaces:     slices.Clone(s.empty),
 		ChangeStreamSkipped: s.skipChange,
+
+		ManifestRecords: ManifestRecords{
+			BaseRound:        s.baseRecords.Load(),
+			IncrementalRound: s.incrRecords.Load(),
+			Unclassified:     s.unclassifiedRecords.Load(),
+			ChangeStream:     s.changeRecords.Load(),
+		},
+		ManifestRecordsPartial: s.recordsPartial.Load(),
 	}
 }

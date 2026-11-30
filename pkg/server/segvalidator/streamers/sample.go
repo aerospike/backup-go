@@ -17,7 +17,6 @@ package streamers
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -48,14 +47,35 @@ const goldenRatio = 0x9E37_79B9_7F4A_7C15
 // asked of the next.
 //
 // While the sample is drawn, the segments the backup holds are counted, see
-// count.go. out is closed as soon as the sample is sent, and StreamSample
-// returns once the count is done too, reporting it in Stats.SegmentsCounted.
+// count.go, and every manifest a restore reads is read to count the records it
+// records, see records.go. out is closed as soon as the sample is sent, and
+// StreamSample returns once both counts are done too, reporting them in
+// Stats.SegmentsCounted and Stats.ManifestRecords.
+//
+// The manifest issues the run meets are the ones of every manifest a restore
+// reads, which the count of the records reads, not only of the manifests the
+// sample is drawn from; each of them is reported once. So are the issues of a
+// stream as a whole, which a run over every segment reports too, once every
+// manifest has been listed.
 //
 // As in StreamAll, the commit record is read first and decides whether the
-// change stream is part of the backup.
-func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment) error {
-	s.stats.reset()
+// change stream is part of the backup, and what the run learns is handed to
+// handlers as it is learned, but for the change stream manifests, which a
+// sample does not read whole. As StreamAll, it serves one run at a time.
+func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment, handlers Handlers) error {
+	ctx, end, err := s.startRun(ctx, handlers)
+	if err != nil {
+		close(out)
 
+		return err
+	}
+	defer end()
+
+	return s.runErr(s.streamSample(ctx, n, out))
+}
+
+// streamSample is StreamSample once the run is started.
+func (s *Streamer) streamSample(ctx context.Context, n int, out chan<- Segment) error {
 	closeOut := sync.OnceFunc(func() { close(out) })
 	defer closeOut()
 
@@ -69,7 +89,7 @@ func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment) 
 		return nil
 	}
 
-	units, _, err := s.restoredUnits(ctx)
+	units, namespaces, err := s.restoredUnits(ctx)
 	if err != nil {
 		s.stats.countFailed(err)
 
@@ -78,8 +98,10 @@ func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment) 
 
 	// A backup of a namespace that held no records has no unit to draw from,
 	// and a sample of nothing is nothing rather than a share of it. Neither
-	// has it anything to count.
+	// has it anything to count, but its namespaces are what a restore finds
+	// them to be all the same.
 	if len(units) == 0 {
+		s.checkEmptyNamespaces(namespaces)
 		s.stats.named.Store(true)
 
 		return nil
@@ -87,9 +109,32 @@ func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment) 
 
 	counts := newUnitCounts(units, false)
 
-	return s.nameAndCount(ctx, units, counts, true, closeOut, func(ctx context.Context) error {
-		return s.sample(ctx, units, n, out)
+	// The sample reorders the units, so the records of the manifests are
+	// counted over a copy of them, in the order counts follows. Only the
+	// slice is copied: both only read what a unit holds.
+	toCount := slices.Clone(units)
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		if err := s.countManifestRecords(gctx, toCount, counts); err != nil {
+			return err
+		}
+
+		// Which namespaces a restore finds no query stream manifest for is
+		// known once every manifest has been listed.
+		s.checkEmptyNamespaces(namespaces)
+
+		return nil
 	})
+
+	g.Go(func() error {
+		return s.nameAndCount(gctx, units, counts, true, closeOut, func(ctx context.Context) error {
+			return s.sample(ctx, units, n, out)
+		})
+	})
+
+	return g.Wait()
 }
 
 // sample sends n segments picked at random out of units to out.
@@ -247,7 +292,9 @@ func (s *Streamer) sampleManifests(ctx context.Context, u *unit, quota int, rnd 
 	// so reading one per segment checked costs next to nothing.
 	picked := newReservoir[file](max(quota, 1), rnd)
 
-	err := s.listManifests(ctx, u, s.options.scanLimit, func(f file) error {
+	// The count of the records lists every manifest, and counts what it
+	// finds, so this listing does not count it again.
+	err := s.listManifests(ctx, u, s.options.scanLimit, false, func(f file) error {
 		picked.offer(f)
 
 		return nil
@@ -284,12 +331,13 @@ func (s *Streamer) sampleFromManifests(ctx context.Context, u *unit, manifests [
 			segments, err := s.sampleManifest(gctx, u, m, part, substream(seedFor(seed, i), 1))
 
 			switch {
-			case errors.Is(err, ErrManifestUnusable), errors.Is(err, ErrSegmentMissing):
-				// A manifest that cannot be read is something to report, not a
-				// reason to stop: the rest of the backup is still worth
-				// checking, and the other manifests still hold a sample.
-				s.stats.addManifestIssue(u.namespace, m.Path, err)
-
+			case err == nil:
+			case isManifestIssue(gctx, err):
+				// A manifest that cannot be read is not a reason to stop: the
+				// rest of the backup is still worth checking, and the other
+				// manifests still hold a sample. It is reported by the count
+				// of the records, which reads every manifest, so it is
+				// reported once whether or not the sample picked it.
 				s.logger.DebugContext(gctx, "manifest could not be sampled from",
 					slog.String("namespace", u.namespace),
 					slog.String("manifest", m.Path),
@@ -297,11 +345,10 @@ func (s *Streamer) sampleFromManifests(ctx context.Context, u *unit, manifests [
 				)
 
 				return nil
-			case err != nil:
+			default:
 				return err
 			}
 
-			s.stats.manifestsRead.Add(1)
 			picked[i] = segments
 
 			return nil
@@ -323,51 +370,18 @@ func (s *Streamer) sampleManifest(ctx context.Context, u *unit, m file, quota in
 		return nil, err
 	}
 
-	body, err := s.store.open(ctx, m.Path)
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-
 	recorded := newReservoir[roundedSegment](quota, rnd)
-	header := manifestHeader{Namespace: u.namespace}
 
-	//nolint:unparam // The splitter passes segments on through a func that can fail, as sending does.
-	offer := func(seg manifestSegment, round Round) error {
+	// Every entry is checked, not only the picked ones: the server aborts the
+	// restore on a malformed entry wherever it sits. The sample stays
+	// uniform: the order the segments are offered in does not matter.
+	header, _, err := s.walkManifest(ctx, u, m, func(seg manifestSegment, _ Segment, round Round) error {
 		recorded.offer(roundedSegment{seg: seg, round: round})
 
 		return nil
-	}
-
-	var splitter *roundSplitter[manifestSegment]
-
-	// Every entry is checked, not only the picked ones: the server aborts the
-	// restore on a malformed entry wherever it sits.
-	err = decodeManifest(body, &header, func(seg manifestSegment) error {
-		if err := seg.check(); err != nil {
-			return err
-		}
-
-		if u.stream != QueryStream {
-			return offer(seg, RoundUnknown)
-		}
-
-		if splitter == nil {
-			splitter = newRoundSplitter(header.IncrRecords, offer)
-		}
-
-		return splitter.push(seg, seg.RecordCount)
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	// The segments held back to tell the rounds apart are offered too, and the
-	// sample stays uniform: the order they are offered in does not matter.
-	if splitter != nil {
-		if err := splitter.finish(true); err != nil {
-			return nil, err
-		}
 	}
 
 	// Unlike a run sending segments as it reads them, a sample is picked once

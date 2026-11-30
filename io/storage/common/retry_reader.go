@@ -179,7 +179,7 @@ func (r *RetryableReader) Read(p []byte) (int, error) {
 
 			// Open a new stream.
 			// Attention: we only log streamErr, as retry will work anyway.
-			if streamErr := r.openStream(); streamErr != nil {
+			if streamErr := r.openStream(); streamErr != nil && r.logger != nil {
 				r.logger.Warn("failed to reopen stream",
 					slog.Any("error", streamErr),
 				)

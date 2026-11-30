@@ -312,7 +312,21 @@ func (l *localStore) open(ctx context.Context, storagePath string) (io.ReadClose
 		return nil, fmt.Errorf("%w: open %s: %w", errclass.ErrStorage, storagePath, err)
 	}
 
-	return f, nil
+	// A directory is not an object of a bucket either.
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+
+		return nil, fmt.Errorf("%w: stat %s: %w", errclass.ErrStorage, storagePath, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+
+		return nil, fmt.Errorf("%w: %s", ErrSegmentMissing, storagePath)
+	}
+
+	return newStorageBody(f, storagePath, info.Size()), nil
 }
 
 // resolve turns a storage path into a file path inside the root directory,

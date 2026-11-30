@@ -75,10 +75,10 @@ func queryDataPath(elem ...string) string {
 // otherwise.
 func streamRun(ctx context.Context, s *Streamer, full bool, n int, out chan<- Segment) error {
 	if full {
-		return s.StreamAll(ctx, out)
+		return s.StreamAll(ctx, out, Handlers{})
 	}
 
-	return s.StreamSample(ctx, n, out)
+	return s.StreamSample(ctx, n, out, Handlers{})
 }
 
 // pollStats reads the stats of s until the function it returns is called.
@@ -268,7 +268,7 @@ func TestStreamSample_FailedCountDoesNotFailTheRun(t *testing.T) {
 	})
 
 	segments := collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 3, out)
+		return s.StreamSample(t.Context(), 3, out, Handlers{})
 	})
 
 	stats := s.Stats()
@@ -292,7 +292,7 @@ func TestStreamAll_CountGivenUpIsListedAgain(t *testing.T) {
 	})
 
 	segments := collect(t, func(out chan<- Segment) error {
-		return s.StreamAll(t.Context(), out)
+		return s.StreamAll(t.Context(), out, Handlers{})
 	})
 
 	stats := s.Stats()
@@ -378,7 +378,7 @@ func TestStreamSample_ClosesOutBeforeTheCountIsDone(t *testing.T) {
 	out := make(chan Segment)
 	done := make(chan error, 1)
 
-	go func() { done <- s.StreamSample(t.Context(), 3, out) }()
+	go func() { done <- s.StreamSample(t.Context(), 3, out, Handlers{}) }()
 
 	drainUntilClosed(t, out)
 
@@ -412,7 +412,7 @@ func TestStreamSample_CanceledWhileCounting(t *testing.T) {
 	out := make(chan Segment)
 	done := make(chan error, 1)
 
-	go func() { done <- s.StreamSample(ctx, 3, out) }()
+	go func() { done <- s.StreamSample(ctx, 3, out, Handlers{}) }()
 
 	drainUntilClosed(t, out)
 	cancel()
@@ -445,7 +445,7 @@ func TestStreamAll_EstimatesWhileCounting(t *testing.T) {
 
 	go func() {
 		done <- drain(func(out chan<- Segment) error {
-			return s.StreamAll(t.Context(), out)
+			return s.StreamAll(t.Context(), out, Handlers{})
 		})
 	}()
 
@@ -563,7 +563,7 @@ func TestStreamAll_ListsTheDataOnce(t *testing.T) {
 	s := newTestStreamer(t, st)
 
 	segments := collect(t, func(out chan<- Segment) error {
-		return s.StreamAll(t.Context(), out)
+		return s.StreamAll(t.Context(), out, Handlers{})
 	})
 
 	require.NotEmpty(t, segments, "StreamAll() want every segment")
@@ -623,7 +623,7 @@ func TestStreaming_RunsDoNotAddUp(t *testing.T) {
 
 	for range 2 {
 		segments := collect(t, func(out chan<- Segment) error {
-			return s.StreamSample(t.Context(), 2, out)
+			return s.StreamSample(t.Context(), 2, out, Handlers{})
 		})
 
 		stats := s.Stats()
@@ -878,7 +878,7 @@ func TestStreamAll_LetsGoOfTheCount(t *testing.T) {
 			s := newTestStreamer(t, st, WithConcurrency(1))
 
 			collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			s.stats.mu.Lock()
@@ -952,7 +952,7 @@ func TestStreamAll_EstimatesAfterAFailedCount(t *testing.T) {
 	s := newTestStreamer(t, st, WithConcurrency(1))
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamAll(t.Context(), out)
+		return s.StreamAll(t.Context(), out, Handlers{})
 	})
 
 	stats := s.Stats()
@@ -1002,7 +1002,7 @@ func TestStreamSample_DotDirectoryIsNotAPartition(t *testing.T) {
 	s := newTestStreamer(t, &s3Store{client: newFakeBucket(b.files), bucket: testBucket})
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out)
+		return s.StreamSample(t.Context(), 2, out, Handlers{})
 	})
 
 	assert.EqualValues(t, partitions*perPart, s.Stats().SegmentsCounted, msgSegmentsCounted)
@@ -1096,12 +1096,12 @@ func TestStreaming_RunAfterAFailedCount(t *testing.T) {
 	})
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out)
+		return s.StreamSample(t.Context(), 2, out, Handlers{})
 	})
 	require.Error(t, s.Stats().CountErr, msgCountErr)
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out)
+		return s.StreamSample(t.Context(), 2, out, Handlers{})
 	})
 
 	stats := s.Stats()
@@ -1117,7 +1117,7 @@ func TestStats_ResetClearsEveryField(t *testing.T) {
 
 	var st stats
 
-	st.addManifestIssue(testNS, "m", errStorage)
+	st.manifestIssues.Store(1)
 	st.setCommit(&CommitRecord{Namespace: testNS}, true)
 	st.addQueryManifest(testNS, 0)
 	st.addChangeNode(testNS)
@@ -1126,10 +1126,12 @@ func TestStats_ResetClearsEveryField(t *testing.T) {
 	st.countFailed(errStorage)
 	st.named.Store(true)
 	st.countDone.Store(true)
+	st.recordsPartial.Store(true)
 
 	for _, n := range []*atomic.Int64{
-		&st.namespaces, &st.manifestsFound, &st.manifestsRead, &st.manifestsFailed, &st.segments,
+		&st.namespaces, &st.manifestsFound, &st.manifestsRead, &st.manifestIssues, &st.segments,
 		&st.unrecorded, &st.superseded, &st.segmentsCounted, &st.dirsToCount, &st.dirsCounted,
+		&st.baseRecords, &st.incrRecords, &st.unclassifiedRecords, &st.changeRecords,
 	} {
 		n.Store(1)
 	}

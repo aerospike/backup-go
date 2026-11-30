@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 
 	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/models"
 )
 
 // errStopListing ends a listing early without failing it. A sampler asks for a
@@ -87,6 +89,64 @@ type store interface {
 	// file. It is the only operation of this interface that transfers the
 	// contents of a backup.
 	open(ctx context.Context, path string) (io.ReadCloser, error)
+}
+
+// retrier is a store whose downloads can be retried.
+type retrier interface {
+	// withRetry returns the store retrying its downloads by policy.
+	withRetry(policy *models.RetryPolicy, logger *slog.Logger) store
+}
+
+// storageBody is a download of a store. An error reading it, but for the end of
+// it, is the storage failing to serve it, which is an errclass.ErrStorage
+// whatever the error is, an unexpected end of it included: what was downloaded
+// is not what the storage holds, and says nothing about it. So is an end of it
+// before the size the storage said the object has: a backup is not written to
+// once it is over, so a download ending early is one the storage broke off.
+type storageBody struct {
+	io.ReadCloser
+
+	path string
+	// size is the size the storage said the object has, unknownSize when it
+	// did not say, and read how much of it was read.
+	size int64
+	read int64
+}
+
+// storageErr marks err as the storage failing, when the store reporting it did
+// not mark it so itself.
+func storageErr(err error) error {
+	if errors.Is(err, errclass.ErrStorage) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", errclass.ErrStorage, err)
+}
+
+// unknownSize is the size of a download the storage said no size of.
+const unknownSize = -1
+
+// newStorageBody wraps a download of path, of size bytes or unknownSize.
+func newStorageBody(body io.ReadCloser, storagePath string, size int64) *storageBody {
+	return &storageBody{ReadCloser: body, path: storagePath, size: size}
+}
+
+func (b *storageBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+
+	switch {
+	case err == nil:
+	case errors.Is(err, io.EOF):
+		if b.size != unknownSize && b.read < b.size {
+			err = fmt.Errorf("%w: read %s: %d of %d bytes: %w",
+				errclass.ErrStorage, b.path, b.read, b.size, io.ErrUnexpectedEOF)
+		}
+	default:
+		err = fmt.Errorf("%w: read %s: %w", errclass.ErrStorage, b.path, err)
+	}
+
+	return n, err
 }
 
 // limitable is a store whose requests can share a limit. A store wrapping

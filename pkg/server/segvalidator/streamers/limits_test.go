@@ -1,0 +1,317 @@
+// Copyright 2024-2026 Aerospike, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package streamers
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/models"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// A manifest error is an issue of the manifest only when its bytes caused it
+// and the run did not stop the read.
+func TestIsManifestIssue(t *testing.T) {
+	t.Parallel()
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{name: "unusable manifest", ctx: t.Context(), err: ErrManifestUnusable, want: true},
+		{name: "missing segment", ctx: t.Context(), err: ErrSegmentMissing, want: true},
+		{name: "storage failing", ctx: t.Context(), err: errStorage},
+		{name: "read the run stopped", ctx: canceled, err: ErrManifestUnusable},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, isManifestIssue(tt.ctx, tt.err))
+		})
+	}
+}
+
+// The partition of a manifest names one directory of the data directory, and a
+// segment named by its bare name one file of it.
+func TestDecodeManifest_PartitionNamesOneDirectory(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		give    string
+		want    string
+		wantErr bool
+	}{
+		{name: "partition id", give: `7`, want: "p7"},
+		{name: "partition id out of range", give: `4096`, wantErr: true},
+		{name: "negative partition id", give: `-1`, wantErr: true},
+		{name: "fractional partition id", give: `1.5`, wantErr: true},
+		{name: "partition id with a leading zero", give: `07`, wantErr: true},
+		{name: "directory named directly", give: `"node-a"`, want: "node-a"},
+		{name: "path leaving the data directory", give: `"../../../other"`, wantErr: true},
+		{name: "parent directory", give: `".."`, wantErr: true},
+		{name: "current directory", give: `"."`, wantErr: true},
+		{name: "backslash in name", give: `"a\\b"`, wantErr: true},
+		{name: "control character in name", give: `"a\u0000b"`, wantErr: true},
+		{name: "name longer than a file name", give: `"` + strings.Repeat("a", maxNameLength+1) + `"`, wantErr: true},
+		{name: "empty name", give: `""`, wantErr: true},
+		// A partition written as null is one the manifest does not name.
+		{name: "null", give: `null`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			header, _, err := decodeAll(t, `{"partition_id":`+tt.give+`,"segments":[]}`)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrManifestUnusable)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, header.Partition)
+		})
+	}
+}
+
+// A segment named by a name no storage holds, or that leaves its directory, is
+// refused as the manifest naming it being unusable, rather than asked of the
+// storage.
+func TestManifestSegment_ResolveRefusesNamesNoStorageHolds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		give string
+	}{
+		{name: "current directory", give: "."},
+		{name: "parent directory", give: ".."},
+		{name: "control character", give: "a\x00b.seg"},
+		{name: "control character in a path", give: "bk/ns/a\nb/x.seg"},
+		{name: "element longer than a file name", give: strings.Repeat("a", maxNameLength+1)},
+		{name: "path longer than a key", give: strings.Repeat("a/", maxKeyLength/2+1) + "x.seg"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := manifestSegment{SegmentName: tt.give}.resolve("", "bk/data", "p0")
+			require.ErrorIs(t, err, ErrManifestUnusable)
+		})
+	}
+}
+
+// A segment named the way the server names one is resolved.
+func TestManifestSegment_ResolveTakesServerNames(t *testing.T) {
+	t.Parallel()
+
+	got, err := manifestSegment{SegmentName: "7-0000000001-00000a.seg"}.resolve("", "bk/data", "p0")
+	require.NoError(t, err)
+	assert.Equal(t, "bk/data/p0/7-0000000001-00000a.seg", got)
+}
+
+// What a manifest says beyond its segments is walked over, however it nests,
+// a number no float holds included.
+func TestDecodeManifest_UnknownFieldsAreSkipped(t *testing.T) {
+	t.Parallel()
+
+	header, segments, err := decodeAll(t, `{"extra":{"a":[1e400,{"b":"c"},[]],"d":null},"namespace":"ns1",`+
+		`"more":"text","segments":[{"segment_name":"a.seg","size":1,"checksum":"00000000"}],"tail":[[[]]]}`)
+	require.NoError(t, err)
+
+	assert.Equal(t, "ns1", header.Namespace)
+	require.Len(t, segments, 1)
+	assert.Equal(t, "a.seg", segments[0].SegmentName)
+}
+
+// openCounting tracks the downloads of a store open at once.
+type openCounting struct {
+	store
+
+	opened atomic.Int64
+	most   atomic.Int64
+}
+
+func (c *openCounting) open(ctx context.Context, storagePath string) (io.ReadCloser, error) {
+	body, err := c.store.open(ctx, storagePath)
+	if err != nil {
+		return nil, err
+	}
+
+	n := c.opened.Add(1)
+	for {
+		most := c.most.Load()
+		if n <= most || c.most.CompareAndSwap(most, n) {
+			break
+		}
+	}
+
+	// Long enough for the reads of several units to overlap.
+	time.Sleep(time.Millisecond)
+
+	return &countedBody{ReadCloser: body, opened: &c.opened}, nil
+}
+
+// countedBody tells openCounting when it is closed.
+type countedBody struct {
+	io.ReadCloser
+
+	opened *atomic.Int64
+}
+
+func (b *countedBody) Close() error {
+	b.opened.Add(-1)
+
+	return b.ReadCloser.Close()
+}
+
+// The manifests of all units are read out of one pool, so no more of them are
+// read at once than the concurrency, however many units are counted at once.
+func TestCountManifestRecords_ReadsShareOnePool(t *testing.T) {
+	t.Parallel()
+
+	const concurrency = 2
+
+	b := newTestBackupTree(t, 8, 1, 0, 0)
+	for n := range 6 {
+		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 1)
+	}
+
+	root := t.TempDir()
+	writeBackup(t, root, b)
+
+	st := &openCounting{store: &localStore{root: root}}
+	s := newTestStreamer(t, st, WithConcurrency(concurrency))
+
+	units, _, err := s.restoredUnits(t.Context())
+	require.NoError(t, err)
+
+	require.NoError(t, s.countManifestRecords(t.Context(), units, countedUnits(units)))
+	assert.LessOrEqual(t, st.most.Load(), int64(concurrency), "manifests read at once")
+}
+
+// A sample describes the segments it picks by all of what their manifest says,
+// even what it says after them: a segment named by its bare name is located by
+// a partition written after it.
+func TestStreamSample_SegmentsAreDescribedByTheWholeManifest(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBackupTree(t, 1, 1, 0, 0)
+	segmentPath := b.recorded[0]
+	b.put(b.manifestPath(0), []byte(fmt.Sprintf(
+		`{"segments":[{"segment_name":%q,"size":%d,"checksum":%q,"record_count":1}],"partition_id":0}`,
+		path.Base(segmentPath), len(b.files[segmentPath]), testChecksum)))
+
+	for _, sc := range storesOf(t, b) {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := newTestStreamer(t, sc.store)
+
+			segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) })
+			require.Len(t, segments, 1)
+			assert.Equal(t, segmentPath, segments[0].Path)
+		})
+	}
+}
+
+// A streamer serves one run at a time.
+func TestStreamer_OneRunAtATime(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBackupTree(t, 2, 2, 0, 0)
+
+	root := t.TempDir()
+	writeBackup(t, root, b)
+	s := newTestStreamer(t, &localStore{root: root})
+
+	// The first run waits on its consumer, which is not reading yet.
+	first := make(chan Segment)
+	done := make(chan error, 1)
+
+	go func() { done <- s.StreamAll(t.Context(), first, Handlers{}) }()
+
+	require.Eventually(t, s.running.Load, time.Second, time.Millisecond, "first run started")
+
+	second := make(chan Segment)
+	require.ErrorIs(t, s.StreamSample(t.Context(), 1, second, Handlers{}), ErrRunning)
+
+	_, open := <-second
+	assert.False(t, open, "out of the refused run left open")
+
+	for range first {
+		continue
+	}
+
+	require.NoError(t, <-done)
+	assert.False(t, s.running.Load(), "run over")
+	require.NoError(t, drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) }))
+}
+
+// A directory where a segment is looked for is no segment, as a key below
+// which objects sit is no object of a bucket.
+func TestLocalStore_DirectoryIsNoSegment(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bk", "a.seg"), 0o750))
+
+	_, err := (&localStore{root: root}).open(t.Context(), "bk/a.seg")
+	require.ErrorIs(t, err, ErrSegmentMissing)
+}
+
+// A streamer retries by the default policy unless told otherwise, and by none
+// when given no policy.
+func TestWithRetryPolicy(t *testing.T) {
+	t.Parallel()
+
+	client := &flakyBucket{}
+
+	byDefault, err := NewS3(client, testBucket, testBackupID)
+	require.NoError(t, err)
+	assert.Equal(t, models.NewDefaultRetryPolicy(), byDefault.options.retryPolicy)
+
+	none, err := NewS3(client, testBucket, testBackupID, WithRetryPolicy(nil))
+	require.NoError(t, err)
+	assert.Nil(t, none.options.retryPolicy)
+
+	st, ok := none.segments.(*s3Store)
+	require.True(t, ok, "segments of an S3 streamer")
+	assert.Nil(t, st.retry, "downloads retried with no policy")
+
+	_, err = NewS3(client, testBucket, testBackupID, WithRetryPolicy(models.NewRetryPolicy(0, 0.5, 1)))
+	require.ErrorIs(t, err, errclass.ErrInvalidConfig, "invalid policy")
+}

@@ -408,3 +408,37 @@ func TestIsNetworkErrorInvalid(t *testing.T) {
 func sneakyClose(c io.Closer) {
 	_ = c.Close()
 }
+
+// A reader without a logger retries a stream it fails to reopen as one with a
+// logger does, instead of panicking on the missing logger.
+func TestRetryableReader_ReopenFailureWithoutLogger(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	policy := &models.RetryPolicy{MaxRetries: 2, BaseTimeout: time.Millisecond, Multiplier: 1}
+
+	reader := &seqReadCloser{
+		reads: []readResult{
+			{n: 5, err: io.ErrUnexpectedEOF},
+			{n: 5, err: nil},
+		},
+	}
+
+	rrMock := mocks.NewMockrangeReader(t)
+	rrMock.EXPECT().OpenRange(ctx, mock.Anything, mock.Anything).Return(reader, nil).Once().
+		On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
+		Return(nil, errTest)
+	rrMock.On("GetSize").Return(testSize)
+
+	rr, err := NewRetryableReader(ctx, rrMock, policy, nil)
+	require.NoError(t, err)
+	defer sneakyClose(rr)
+
+	buf := make([]byte, 2048)
+
+	require.NotPanics(t, func() {
+		n, err := rr.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 5, n)
+	})
+}

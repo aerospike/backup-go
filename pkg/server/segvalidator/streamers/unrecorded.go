@@ -177,7 +177,10 @@ func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec 
 	found := rec.of(dir)
 	seed := maphash.MakeSeed()
 
-	names := s.recordedNames(ctx, u, dir, found.manifests, seed)
+	names, err := s.recordedNames(ctx, u, dir, found.manifests, seed)
+	if err != nil {
+		return err
+	}
 
 	// Without the names, every segment of the directory would look like one
 	// nothing recorded, which is worse than saying nothing about it.
@@ -224,14 +227,20 @@ func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec 
 // segments they record in it, as hashes of their paths: what is needed of them
 // is whether a listed segment is one of them. It returns nothing at all, and no
 // error, for a directory whose manifests cannot be read again, because nothing
-// can be concluded about what it holds.
+// can be concluded about what it holds. A storage that fails to serve them, or
+// a run that stopped reading them, is the error returned: the backup cannot be
+// read, which ends the run rather than passing over the directory.
 func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manifests []string, seed maphash.Seed,
-) map[uint64]struct{} {
+) (map[uint64]struct{}, error) {
 	names := make(map[uint64]struct{})
 
 	for _, manifestPath := range manifests {
 		err := s.readRecordedNames(ctx, u, dir, file{Path: manifestPath}, seed, names)
 		if err != nil {
+			if !isManifestIssue(ctx, err) {
+				return nil, fmt.Errorf("failed to read manifest %s again: %w", manifestPath, err)
+			}
+
 			// A manifest that was read once and cannot be read again says
 			// nothing new about the backup; the segments it recorded stay
 			// recorded rather than being reported as belonging to nothing.
@@ -241,11 +250,11 @@ func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manif
 				slog.Any("error", err),
 			)
 
-			return nil
+			return nil, nil
 		}
 	}
 
-	return names
+	return names, nil
 }
 
 // readRecordedNames adds the segments one manifest records in a directory to

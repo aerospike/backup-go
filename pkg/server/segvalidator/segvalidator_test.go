@@ -15,9 +15,11 @@
 package segvalidator
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/models"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/segment"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/streamers"
@@ -173,8 +176,14 @@ type stubStreamer struct {
 	recordedChecksum string
 	// recordedCount is the number of records the manifests claim.
 	recordedCount int64
+	// changeManifestRecords is the num_records every change stream manifest
+	// claims for all of its segments, handed over once a full run named them.
+	changeManifestRecords *int64
 	// stats is what the streamer reports having seen.
 	stats streamers.Stats
+	// manifestIssues are handed to the issue handler of a run before it names
+	// its segments, and counted in Stats.ManifestIssues.
+	manifestIssues []streamers.ManifestIssue
 	// segments is the number of segments the backup holds.
 	segments int
 	// fromManifest makes every segment one a manifest named.
@@ -228,26 +237,44 @@ func (s *stubStreamer) BackupID() string {
 	return stubBackupID
 }
 
-func (s *stubStreamer) StreamAll(ctx context.Context, out chan<- streamers.Segment) error {
-	return s.run(ctx, s.segments, out)
+func (s *stubStreamer) StreamAll(
+	ctx context.Context, out chan<- streamers.Segment, handlers streamers.Handlers,
+) error {
+	return s.run(ctx, s.segments, true, out, handlers)
 }
 
 func (s *stubStreamer) StreamSample(
-	ctx context.Context, n int, out chan<- streamers.Segment,
+	ctx context.Context, n int, out chan<- streamers.Segment, handlers streamers.Handlers,
 ) error {
-	return s.run(ctx, min(n, s.segments), out)
+	return s.run(ctx, min(n, s.segments), false, out, handlers)
 }
 
-// run names count segments and, while countGate holds, keeps counting the
-// backup after out is closed, as the streamers of this module do.
-func (s *stubStreamer) run(ctx context.Context, count int, out chan<- streamers.Segment) error {
+// run hands the commit record and the manifest issues over, names count
+// segments, hands the change stream manifests of a full run over and, while
+// countGate holds, keeps counting the backup after out is closed, as the
+// streamers of this module do.
+func (s *stubStreamer) run(
+	ctx context.Context, count int, all bool, out chan<- streamers.Segment, handlers streamers.Handlers,
+) error {
 	s.named.Store(false)
 	s.countDone.Store(s.countGate == nil && !s.noCount)
 
 	defer func() { s.countDone.Store(!s.noCount) }()
 
+	if err := s.handOver(handlers); err != nil {
+		close(out)
+
+		return err
+	}
+
 	if err := s.stream(ctx, count, out); err != nil {
 		return err
+	}
+
+	if all {
+		if err := s.handOverChangeManifests(count, handlers); err != nil {
+			return err
+		}
 	}
 
 	if s.countGate == nil {
@@ -260,6 +287,60 @@ func (s *stubStreamer) run(ctx context.Context, count int, out chan<- streamers.
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// handOver hands the commit record, when the streamer read one, and the manifest
+// issues to handlers.
+func (s *stubStreamer) handOver(handlers streamers.Handlers) error {
+	if s.stats.Commit.State != 0 {
+		if err := handlers.Commit(&s.stats.Commit); err != nil {
+			return err
+		}
+	}
+
+	for i := range s.manifestIssues {
+		if err := handlers.Issue(&s.manifestIssues[i]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// handOverChangeManifests hands every change stream manifest the first count
+// segments came from to handlers, as a full run does once it named them.
+func (s *stubStreamer) handOverChangeManifests(count int, handlers streamers.Handlers) error {
+	if !s.fromManifest {
+		return nil
+	}
+
+	segments := make(map[string]int64)
+
+	for i := range count {
+		if s.streamKind == streamers.ChangeStream || i >= count-s.changeSegments {
+			segments[s.manifestOf(i)]++
+		}
+	}
+
+	// A manifest with an issue is one the streamer could not read whole.
+	for _, issue := range s.manifestIssues {
+		delete(segments, issue.Path)
+	}
+
+	for manifestPath, n := range segments {
+		manifest := streamers.ChangeManifest{
+			Namespace: stubNS,
+			Path:      manifestPath,
+			Records:   s.changeManifestRecords,
+			Segments:  n,
+		}
+
+		if err := handlers.ChangeManifest(&manifest); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (s *stubStreamer) stream(ctx context.Context, count int, out chan<- streamers.Segment) error {
@@ -340,6 +421,7 @@ func (s *stubStreamer) Stats() streamers.Stats {
 	stats.SegmentsEstimate = int64(s.segments)
 	stats.CountDone = s.countDone.Load()
 	stats.CountErr = s.countErr
+	stats.ManifestIssues += int64(len(s.manifestIssues))
 
 	return stats
 }
@@ -402,13 +484,77 @@ func breakSegment(payload []byte) []byte {
 	return broken
 }
 
+// issueBuffer is the issues writer of a test validator. Validate writes to it
+// from several goroutines, one at a time, and a test reads it once Validate
+// returned.
+type issueBuffer struct {
+	bytes.Buffer
+}
+
+// testIssues keeps the issues writer of the validator of every streamer a test
+// runs, so that a test reads the issues of a run by the streamer it ran over.
+var testIssues sync.Map
+
+// newTestSegValidator creates a validator that parses the segments it checks,
+// which is what most tests here are about, and writes its issues to a buffer
+// issuesOf reads. opts are applied after it, so a test of the checks made
+// without parsing passes WithParseSegments(false).
 func newTestSegValidator(t *testing.T, streamer Streamer, opts ...Option) *SegValidator {
 	t.Helper()
 
-	v, err := NewSegValidator(streamer, opts...)
+	buf := &issueBuffer{}
+	testIssues.Store(streamer, buf)
+	t.Cleanup(func() { testIssues.Delete(streamer) })
+
+	v, err := NewSegValidator(streamer, buf, append([]Option{WithParseSegments(true)}, opts...)...)
 	require.NoError(t, err)
 
 	return v
+}
+
+// issuesOf reads the issues the validator of streamer wrote.
+func issuesOf(t *testing.T, streamer Streamer) []models.Issue {
+	t.Helper()
+
+	stored, ok := testIssues.Load(streamer)
+	require.True(t, ok, "no validator over the streamer")
+
+	buf, ok := stored.(*issueBuffer)
+	require.True(t, ok, "issues writer of another type")
+
+	return readIssues(t, buf.Bytes())
+}
+
+// readIssues reads issues the way a consumer of JSON Lines does: one JSON
+// object per line, every line ended by a newline.
+func readIssues(t *testing.T, written []byte) []models.Issue {
+	t.Helper()
+
+	if len(written) > 0 {
+		require.Equal(t, byte('\n'), written[len(written)-1], "issues end with a newline")
+	}
+
+	var issues []models.Issue
+
+	scanner := bufio.NewScanner(bytes.NewReader(written))
+	for scanner.Scan() {
+		var issue models.Issue
+
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &issue), "issue line %q", scanner.Text())
+
+		issues = append(issues, issue)
+	}
+
+	require.NoError(t, scanner.Err())
+
+	return issues
+}
+
+// assertIssueErr asserts that an issue describes err.
+func assertIssueErr(t *testing.T, issue *models.Issue, err error) {
+	t.Helper()
+
+	assert.Contains(t, issue.Error, err.Error(), "issue %+v", issue)
 }
 
 func TestSegValidator_ValidateReadableBackup(t *testing.T) {
@@ -420,7 +566,7 @@ func TestSegValidator_ValidateReadableBackup(t *testing.T) {
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+	require.False(t, report.Failed(), msgValidateIssues, issuesOf(t, streamer))
 
 	assert.Equal(t, stubBackupID, report.BackupID)
 
@@ -525,7 +671,7 @@ func TestSegValidator_RecordsPerStreamAndRound(t *testing.T) {
 
 			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 			require.NoError(t, err)
-			require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+			require.False(t, report.Failed(), msgValidateIssues, issuesOf(t, streamer))
 
 			assert.Equal(t, tt.wantBase, report.BaseRoundRecords)
 			assert.Equal(t, tt.wantIncremental, report.IncrementalRoundRecords)
@@ -595,8 +741,10 @@ func TestSegValidator_UnrestorableSegmentIsRefused(t *testing.T) {
 			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 			require.NoError(t, err)
 
-			require.Len(t, report.Issues, 1)
-			require.ErrorIs(t, report.Issues[0].Err, tt.wantErr)
+			issues := issuesOf(t, streamer)
+			require.Len(t, issues, 1)
+			assertIssueErr(t, &issues[0], tt.wantErr)
+			assert.EqualValues(t, 1, report.Issues)
 
 			assert.Zero(t, report.ValidSegments)
 			assert.EqualValues(t, 1, report.InvalidSegments)
@@ -618,7 +766,7 @@ func TestSegValidator_ChangeStreamIsNotPartitionChecked(t *testing.T) {
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+	require.False(t, report.Failed(), msgValidateIssues, issuesOf(t, streamer))
 }
 
 func TestSegValidator_ManifestPartitionOutranksDirectory(t *testing.T) {
@@ -635,7 +783,7 @@ func TestSegValidator_ManifestPartitionOutranksDirectory(t *testing.T) {
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+	require.False(t, report.Failed(), msgValidateIssues, issuesOf(t, streamer))
 }
 
 func TestSegValidator_BrokenRecordIsLocated(t *testing.T) {
@@ -649,24 +797,28 @@ func TestSegValidator_BrokenRecordIsLocated(t *testing.T) {
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.Len(t, report.Issues, 1)
 
-	issue := report.Issues[0]
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
 
+	issue := issues[0]
+
+	assert.Equal(t, models.IssueKindSegment, issue.Kind)
 	assert.Equal(t, stubNS, issue.Namespace)
-	assert.Equal(t, stubSegmentPath(0), issue.SegmentPath)
+	assert.Equal(t, stubSegmentPath(0), issue.Segment)
 
 	// The issue points at the first record.
-	assert.Zero(t, issue.RecordIndex)
-	assert.Equal(t, fixtureFrameHeaderBytes, issue.Offset)
-
-	var recordErr *segment.RecordError
-	require.ErrorAs(t, issue.Err, &recordErr)
+	require.NotNil(t, issue.RecordIndex, "record index of a broken record")
+	require.NotNil(t, issue.Offset, "offset of a broken record")
+	assert.Zero(t, *issue.RecordIndex)
+	assert.Equal(t, fixtureFrameHeaderBytes, *issue.Offset)
 
 	assert.Zero(t, report.ValidSegments)
 	assert.EqualValues(t, 1, report.InvalidSegments)
 }
 
+// A segment the streamer could not open for a reason of its own, which is not
+// the storage failing, is what is wrong with that segment.
 func TestSegValidator_UnreadableSegmentIsReported(t *testing.T) {
 	t.Parallel()
 
@@ -675,22 +827,61 @@ func TestSegValidator_UnreadableSegmentIsReported(t *testing.T) {
 		return nil, errOpenSegment
 	}
 
-	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
+	_, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
 
-	require.Len(t, report.Issues, 1)
-	require.ErrorIs(t, report.Issues[0].Err, errOpenSegment)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assertIssueErr(t, &issues[0], errOpenSegment)
 
-	assert.Equal(t, -1, report.Issues[0].RecordIndex, "want -1 for a segment that was never read")
+	assert.Nil(t, issues[0].RecordIndex, "want no record for a segment that was never read")
 }
 
-func TestSegValidator_IssuesAreCapped(t *testing.T) {
+// A storage that fails to serve a segment, once the streamer retried it, ends
+// the run: the backup cannot be read, which is not a broken segment.
+func TestSegValidator_StorageFailureEndsTheRun(t *testing.T) {
 	t.Parallel()
 
-	const (
-		segments  = 20
-		maxIssues = 5
-	)
+	errStorage := fmt.Errorf("%w: connection reset", errclass.ErrStorage)
+
+	tests := []struct {
+		name string
+		open func(string) (io.ReadCloser, error)
+	}{
+		{
+			name: "open",
+			open: func(string) (io.ReadCloser, error) { return nil, errStorage },
+		},
+		{
+			name: "read",
+			open: func(string) (io.ReadCloser, error) { return io.NopCloser(errReader{err: errStorage}), nil },
+		},
+	}
+
+	for _, tt := range tests {
+		for _, parse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/parse %v", tt.name, parse), func(t *testing.T) {
+				t.Parallel()
+
+				streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
+				streamer.fromManifest = true
+				streamer.recordedChecksum = fixtureSegmentCRC32C
+				streamer.openFunc = tt.open
+
+				_, err := newTestSegValidator(t, streamer, WithParseSegments(parse)).Validate(t.Context(), CheckAll)
+				require.ErrorIs(t, err, errclass.ErrStorage)
+				assert.Contains(t, err.Error(), stubSegmentPath(0))
+				assert.Empty(t, issuesOf(t, streamer), "a storage failure written as an issue")
+			})
+		}
+	}
+}
+
+// Every issue is written out, however many there are: nothing caps them.
+func TestSegValidator_EveryIssueIsWritten(t *testing.T) {
+	t.Parallel()
+
+	const segments = 20
 
 	payload := decodeSegmentHex(t, fixtureSegmentHex)
 	streamer := newStubStreamer(payload, segments)
@@ -698,13 +889,12 @@ func TestSegValidator_IssuesAreCapped(t *testing.T) {
 		return io.NopCloser(bytes.NewReader(breakSegment(payload))), nil
 	}
 
-	report, err := newTestSegValidator(t, streamer, WithMaxIssues(maxIssues)).
-		Validate(t.Context(), CheckAll)
+	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.Len(t, report.Issues, maxIssues)
 
+	assert.Len(t, issuesOf(t, streamer), segments)
+	assert.EqualValues(t, segments, report.Issues)
 	assert.EqualValues(t, segments, report.InvalidSegments)
-	assert.True(t, report.Truncated())
 }
 
 func TestSegValidator_OversizedSegment(t *testing.T) {
@@ -719,8 +909,10 @@ func TestSegValidator_OversizedSegment(t *testing.T) {
 	require.NoError(t, err)
 
 	// The segment is refused as too large.
-	require.Len(t, report.Issues, 1)
-	require.ErrorIs(t, report.Issues[0].Err, ErrSegmentTooLarge)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assertIssueErr(t, &issues[0], ErrSegmentTooLarge)
+	assert.EqualValues(t, 1, report.InvalidSegments)
 }
 
 func TestSegValidator_FullSegmentIsNotTooLarge(t *testing.T) {
@@ -734,8 +926,10 @@ func TestSegValidator_FullSegmentIsNotTooLarge(t *testing.T) {
 	require.NoError(t, err)
 
 	// The segment is parsed and its frame refused.
-	require.Len(t, report.Issues, 1)
-	require.ErrorIs(t, report.Issues[0].Err, segment.ErrBadFrameMagic)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assertIssueErr(t, &issues[0], segment.ErrBadFrameMagic)
+	assert.EqualValues(t, 1, report.InvalidSegments)
 }
 
 func TestSegValidator_SamplingDownloadsOnlyTheSample(t *testing.T) {
@@ -1009,6 +1203,7 @@ func TestProgressOf(t *testing.T) {
 	tests := []struct {
 		name       string
 		checked    int64
+		skipped    int64
 		sampleSize int
 		stats      streamers.Stats
 		want       models.ValidationProgress
@@ -1027,6 +1222,18 @@ func TestProgressOf(t *testing.T) {
 				CheckedSegments: 5, SegmentsToCheck: 10, CheckedPct: 50,
 				SegmentsCounted: 40, DirectoriesToCount: 8, DirectoriesCounted: 2, CountedPct: 25,
 				Pct: 25,
+			},
+		},
+		{
+			// A run is done with a segment it skipped, as with one it checked.
+			name:       "skipped segments count as done",
+			checked:    3,
+			skipped:    2,
+			sampleSize: 10,
+			stats:      streamers.Stats{DirectoriesToCount: 2, DirectoriesCounted: 2, CountDone: true},
+			want: models.ValidationProgress{
+				CheckedSegments: 3, SkippedSegments: 2, SegmentsToCheck: 10, CheckedPct: 50,
+				DirectoriesToCount: 2, DirectoriesCounted: 2, CountedPct: 100, CountDone: true, Pct: 50,
 			},
 		},
 		{
@@ -1141,7 +1348,7 @@ func TestProgressOf(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, progressOf(tt.checked, tt.sampleSize, &tt.stats))
+			assert.Equal(t, tt.want, progressOf(tt.checked, tt.skipped, tt.sampleSize, &tt.stats))
 		})
 	}
 }
@@ -1165,11 +1372,13 @@ func TestSegValidator_MissingSegmentOfAManifest(t *testing.T) {
 	require.EqualValues(t, 2, m.CheckedSegments)
 
 	// The missing segment and the manifest naming it.
-	require.Len(t, m.Issues, 1)
-	require.Equal(t, stubSegmentPath(1), m.Issues[0].SegmentPath)
-	require.Equal(t, stubManifestPath(1), m.Issues[0].ManifestPath)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	require.Equal(t, models.IssueKindSegment, issues[0].Kind)
+	require.Equal(t, stubSegmentPath(1), issues[0].Segment)
+	require.Equal(t, stubManifestPath(1), issues[0].Manifest)
 
-	assert.ErrorIs(t, m.Issues[0].Err, streamers.ErrSegmentMissing)
+	assertIssueErr(t, &issues[0], streamers.ErrSegmentMissing)
 }
 
 func TestSegValidator_SizeMismatchAgainstAManifest(t *testing.T) {
@@ -1185,8 +1394,9 @@ func TestSegValidator_SizeMismatchAgainstAManifest(t *testing.T) {
 	require.EqualValues(t, 1, report.Manifests.Problems)
 	require.Zero(t, report.Manifests.MissingSegments)
 
-	require.Len(t, report.Issues, 1)
-	require.ErrorIs(t, report.Issues[0].Err, ErrSizeMismatch)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assertIssueErr(t, &issues[0], ErrSizeMismatch)
 }
 
 func TestSegValidator_SizeIsOnlyCheckedAgainstAManifest(t *testing.T) {
@@ -1199,7 +1409,7 @@ func TestSegValidator_SizeIsOnlyCheckedAgainstAManifest(t *testing.T) {
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
-	require.False(t, report.Failed(), msgValidateIssues, report.Issues)
+	require.False(t, report.Failed(), msgValidateIssues, issuesOf(t, streamer))
 }
 
 func TestSegValidator_SegmentAgainstItsManifest(t *testing.T) {
@@ -1270,19 +1480,21 @@ func TestSegValidator_SegmentAgainstItsManifest(t *testing.T) {
 			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 			require.NoError(t, err)
 
+			issues := issuesOf(t, streamer)
+
 			if tt.wantErr == nil {
-				require.False(t, report.Failed(), "Validate() reported issues: %+v, %+v",
-					report.Issues, report.Manifests.Issues)
+				require.False(t, report.Failed(), msgValidateIssues, issues)
+				assert.Empty(t, issues, "a run that found nothing wrong writes nothing")
 
 				return
 			}
 
-			require.Len(t, report.Issues, 1)
-			require.ErrorIs(t, report.Issues[0].Err, tt.wantErr)
+			require.Len(t, issues, 1)
+			assertIssueErr(t, &issues[0], tt.wantErr)
 
 			// The mismatch is reported against the manifest.
+			assert.Equal(t, stubManifestPath(0), issues[0].Manifest)
 			assert.EqualValues(t, 1, report.Manifests.Problems)
-			assert.Len(t, report.Manifests.Issues, 1)
 		})
 	}
 }
@@ -1291,15 +1503,15 @@ func TestSegValidator_ManifestIssuesOfTheStreamerAreReported(t *testing.T) {
 	t.Parallel()
 
 	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
+	streamer.manifestIssues = []streamers.ManifestIssue{{
+		Err:       streamers.ErrManifestUnusable,
+		Stream:    streamers.QueryStream,
+		Namespace: stubNS,
+		Path:      stubManifestPath(0),
+	}}
 	streamer.stats = streamers.Stats{
-		ManifestIssues: []streamers.ManifestIssue{{
-			Err:       streamers.ErrManifestUnusable,
-			Namespace: stubNS,
-			Path:      stubManifestPath(0),
-		}},
-		ManifestsFound:  4,
-		ManifestsRead:   3,
-		ManifestsFailed: 1,
+		ManifestsFound: 4,
+		ManifestsRead:  3,
 	}
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
@@ -1312,8 +1524,14 @@ func TestSegValidator_ManifestIssuesOfTheStreamerAreReported(t *testing.T) {
 	require.EqualValues(t, 1, m.Problems)
 
 	// The unusable manifest.
-	require.Len(t, m.Issues, 1)
-	require.Equal(t, stubManifestPath(0), m.Issues[0].ManifestPath)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assert.Equal(t, models.IssueKindManifest, issues[0].Kind)
+	assert.Equal(t, stubNS, issues[0].Namespace)
+	assert.Equal(t, stubManifestPath(0), issues[0].Manifest)
+	assert.Empty(t, issues[0].Segment)
+	assertIssueErr(t, &issues[0], streamers.ErrManifestUnusable)
+	assert.EqualValues(t, 1, report.Issues)
 
 	assert.True(t, report.Failed(), "want a backup whose manifest could not be read to fail")
 }
@@ -1331,11 +1549,10 @@ func TestSegValidator_UnrecordedSegmentsAreReported(t *testing.T) {
 
 	m := report.Manifests
 
-	// The segments no manifest names.
+	// The segments no manifest names are counted, and not written out: a
+	// restore does not read them, so they are no issue.
 	require.EqualValues(t, segments, m.Unrecorded)
-	require.Len(t, m.UnrecordedExamples, segments)
-
-	assert.Contains(t, m.UnrecordedExamples, stubSegmentPath(0))
+	assert.Empty(t, issuesOf(t, streamer))
 
 	// They were read like any other segment, and a backup can hold them and
 	// still restore, so they are reported rather than failed.
@@ -1343,23 +1560,6 @@ func TestSegValidator_UnrecordedSegmentsAreReported(t *testing.T) {
 	assert.EqualValues(t, segments, report.ValidSegments)
 
 	assert.False(t, report.Failed(), "want segments nothing recorded to be reported and not failed")
-}
-
-func TestSegValidator_UnrecordedExamplesAreCapped(t *testing.T) {
-	t.Parallel()
-
-	const maxIssues = 4
-
-	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 20)
-	streamer.unrecorded = true
-
-	report, err := newTestSegValidator(t, streamer, WithMaxIssues(maxIssues)).
-		Validate(t.Context(), CheckAll)
-	require.NoError(t, err)
-
-	// 20 counted and maxIssues named.
-	require.EqualValues(t, 20, report.Manifests.Unrecorded)
-	require.Len(t, report.Manifests.UnrecordedExamples, maxIssues)
 }
 
 func TestSegValidator_NoSegments(t *testing.T) {
@@ -1445,15 +1645,12 @@ func TestSegValidator_NoSegmentsButUnreadableManifests(t *testing.T) {
 	// hold nothing is a broken backup, not a missing one, and what the run
 	// found out about it must not be thrown away with an error.
 	streamer := newStubStreamer(nil, 0)
-	streamer.stats = streamers.Stats{
-		ManifestIssues: []streamers.ManifestIssue{{
-			Err:       streamers.ErrManifestUnusable,
-			Namespace: stubNS,
-			Path:      stubManifestPath(0),
-		}},
-		ManifestsFound:  1,
-		ManifestsFailed: 1,
-	}
+	streamer.manifestIssues = []streamers.ManifestIssue{{
+		Err:       streamers.ErrManifestUnusable,
+		Namespace: stubNS,
+		Path:      stubManifestPath(0),
+	}}
+	streamer.stats = streamers.Stats{ManifestsFound: 1}
 
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
@@ -1490,18 +1687,23 @@ func TestSegValidator_ContextCancelled(t *testing.T) {
 func TestNewSegValidatorValidation(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewSegValidator(nil)
-	require.Error(t, err)
-
 	streamer := newStubStreamer(nil, 0)
 
-	v, err := NewSegValidator(streamer, WithLogger(nil), WithParallel(0), WithMaxIssues(0))
+	_, err := NewSegValidator(nil, io.Discard)
+	require.ErrorIs(t, err, errclass.ErrInvalidConfig)
+
+	// The issues writer is mandatory.
+	_, err = NewSegValidator(streamer, nil)
+	require.ErrorIs(t, err, errclass.ErrInvalidConfig)
+
+	v, err := NewSegValidator(streamer, io.Discard, WithLogger(nil), WithParallel(0))
 	require.NoError(t, err)
 
-	// Options out of range do not change the defaults.
+	// Options out of range do not change the defaults, and segments are not
+	// parsed by default.
 	assert.NotNil(t, v.logger)
 	assert.GreaterOrEqual(t, v.parallel, 1)
-	assert.Equal(t, defaultMaxIssues, v.maxIssues)
+	assert.False(t, v.parseSegments)
 }
 
 // errReader fails partway through a segment, which is what a storage that
@@ -1515,73 +1717,129 @@ func (r errReader) Read([]byte) (int, error) {
 func TestSegValidator_SegmentReadFails(t *testing.T) {
 	t.Parallel()
 
-	errRead := errors.New("connection reset")
+	errRead := errors.New("segment cannot be read")
 
 	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
 	streamer.openFunc = func(string) (io.ReadCloser, error) {
 		return io.NopCloser(errReader{err: errRead}), nil
 	}
 
-	// A download that dies halfway is what is wrong with that segment, not a
-	// reason to abandon the run.
+	// A read failing for a reason other than the storage is what is wrong with
+	// that segment, not a reason to abandon the run.
 	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 	require.NoError(t, err)
 
-	require.Len(t, report.Issues, 1)
-	require.ErrorIs(t, report.Issues[0].Err, errRead)
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assertIssueErr(t, &issues[0], errRead)
 
 	// Nothing was parsed, so the failure points at no record in particular.
-	assert.Equal(t, models.UnknownRecordIndex, report.Issues[0].RecordIndex)
+	assert.Nil(t, issues[0].RecordIndex)
 
 	assert.EqualValues(t, 1, report.InvalidSegments)
 	assert.Zero(t, report.ValidSegments)
 }
 
-func TestSegValidator_StreamerManifestIssuesAreCapped(t *testing.T) {
+// A writer that fails stops the run: the issues it would lose leave the report
+// incomplete.
+func TestSegValidator_IssuesWriterFails(t *testing.T) {
 	t.Parallel()
 
-	const maxIssues = 1
+	tests := []struct {
+		name string
+		// giveStreamer makes the run find an issue.
+		giveStreamer func(t *testing.T) *stubStreamer
+	}{
+		{
+			name: "segment issue",
+			giveStreamer: func(t *testing.T) *stubStreamer {
+				t.Helper()
 
-	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
-	streamer.stats = streamers.Stats{
-		ManifestIssues: []streamers.ManifestIssue{
-			{Err: streamers.ErrManifestUnusable, Namespace: stubNS, Path: stubManifestPath(0)},
-			{Err: streamers.ErrManifestUnusable, Namespace: stubNS, Path: stubManifestPath(1)},
+				payload := decodeSegmentHex(t, fixtureSegmentHex)
+				streamer := newStubStreamer(payload, 3)
+				streamer.openFunc = func(string) (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(breakSegment(payload))), nil
+				}
+
+				return streamer
+			},
 		},
-		ManifestsFound:  2,
-		ManifestsFailed: 2,
+		{
+			name: "manifest issue",
+			giveStreamer: func(t *testing.T) *stubStreamer {
+				t.Helper()
+
+				streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
+				streamer.manifestIssues = []streamers.ManifestIssue{{
+					Err: streamers.ErrManifestUnusable, Namespace: stubNS, Path: stubManifestPath(0),
+				}}
+
+				return streamer
+			},
+		},
+		{
+			name: "commit record issue",
+			giveStreamer: func(t *testing.T) *stubStreamer {
+				t.Helper()
+
+				streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
+				streamer.stats.Commit = streamers.CommitRecord{
+					State:               streamers.CommitPresent,
+					Status:              streamers.StatusAborted,
+					AchievedConsistency: streamers.ConsistencyStrict,
+				}
+
+				return streamer
+			},
+		},
+		{
+			name: "change stream manifest count issue",
+			giveStreamer: func(t *testing.T) *stubStreamer {
+				t.Helper()
+
+				return newChangeManifestStreamer(t, new(int64(changeManifestSegments+1)))
+			},
+		},
 	}
 
-	report, err := newTestSegValidator(t, streamer, WithMaxIssues(maxIssues)).
-		Validate(t.Context(), CheckAll)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	m := report.Manifests
+			v, err := NewSegValidator(tt.giveStreamer(t), errWriter{err: errWrite}, WithParseSegments(true))
+			require.NoError(t, err)
 
-	// maxIssues problems described and 2 counted.
-	require.Len(t, m.Issues, maxIssues)
-	require.EqualValues(t, 2, m.Problems)
+			report, err := v.Validate(t.Context(), CheckAll)
+			require.ErrorIs(t, err, errWrite)
+			assert.Nil(t, report)
+		})
+	}
+}
 
-	assert.True(t, m.Truncated(), "want a report describing fewer problems than it counted")
+// errWrite is what a writer that cannot take an issue fails with.
+var errWrite = errors.New("disk is full")
+
+// errWriter is an issues writer that fails every write.
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }
 
 func TestNewSegValidator_Options(t *testing.T) {
 	t.Parallel()
 
-	const (
-		parallel  = 3
-		maxIssues = 7
-	)
+	const parallel = 3
 
 	logger := slog.New(slog.DiscardHandler)
 
-	v, err := NewSegValidator(newStubStreamer(nil, 0),
-		WithLogger(logger), WithParallel(parallel), WithMaxIssues(maxIssues))
+	v, err := NewSegValidator(newStubStreamer(nil, 0), io.Discard,
+		WithLogger(logger), WithParallel(parallel), WithParseSegments(true))
 	require.NoError(t, err)
 
 	assert.Same(t, logger, v.logger, "WithLogger() did not set the logger")
 	assert.Equal(t, parallel, v.parallel)
-	assert.Equal(t, maxIssues, v.maxIssues)
+	assert.True(t, v.parseSegments)
 }
 
 func TestSegValidator_ContextCancelledMidRun(t *testing.T) {

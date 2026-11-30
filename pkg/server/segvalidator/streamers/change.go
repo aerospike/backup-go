@@ -82,8 +82,10 @@ func parseChangeManifest(manifestPath string) (node string, name manifestname.Na
 //
 // limit bounds the manifests the listing looks at, zero meaning all of them. A
 // listing cut short may miss the newest manifest, which is then picked from the
-// ones it looked at.
-func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int) ([]file, error) {
+// ones it looked at. track tells to count what the listing finds in the stats,
+// which a listing going over manifests another one of the run already listed
+// does not.
+func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int, track bool) ([]file, error) {
 	var (
 		picked     []file
 		newest     file
@@ -107,7 +109,9 @@ func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int) ([]f
 
 		scanned++
 
-		s.stats.manifestsFound.Add(1)
+		if track {
+			s.stats.manifestsFound.Add(1)
+		}
 
 		_, name, ok := parseChangeManifest(f.Path)
 
@@ -129,7 +133,9 @@ func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int) ([]f
 		return nil, fmt.Errorf("list manifests of %s: %w", u.manifests(), err)
 	}
 
-	s.stats.superseded.Add(superseded)
+	if track {
+		s.stats.superseded.Add(superseded)
+	}
 
 	if capped {
 		s.logger.WarnContext(ctx, "the change stream manifests of the node were not all listed, "+
@@ -146,7 +152,7 @@ func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int) ([]f
 
 	// Only a listing that saw every manifest of the node knows it is a node the
 	// server restores. A node is counted once, by the unit that is the node.
-	if !capped {
+	if track && !capped {
 		s.countChangeNode(u)
 	}
 
@@ -158,7 +164,7 @@ func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int) ([]f
 // restores, which fails the restore of its change stream.
 func (s *Streamer) countChangeNode(u *unit) {
 	if n := s.stats.addChangeNode(u.namespace); n == maxChangeNodes+1 {
-		s.stats.addManifestIssue(u.namespace, streamRoot(s.dir, u.namespace, ChangeStream),
+		s.reportIssue(ChangeStream, u.namespace, streamRoot(s.dir, u.namespace, ChangeStream),
 			fmt.Errorf("%w: change stream of more than %d nodes, the server restores at most %d",
 				ErrManifestUnusable, maxChangeNodes, maxChangeNodes))
 	}
@@ -166,14 +172,15 @@ func (s *Streamer) countChangeNode(u *unit) {
 
 // listManifests calls fn for every manifest of a unit a restore reads, and
 // stops without failing when fn returns errStopListing. limit bounds the
-// manifests the listing looks at, zero meaning all of them.
+// manifests the listing looks at, zero meaning all of them. track tells to
+// count what the listing finds in the stats, see changeManifests.
 //
 // A query stream is restored from all of its manifests, which are handed over
 // as they are listed. A change stream is restored from the newest manifest of
 // its node, which is only known once all of them have been listed.
-func (s *Streamer) listManifests(ctx context.Context, u *unit, limit int, fn func(file) error) error {
+func (s *Streamer) listManifests(ctx context.Context, u *unit, limit int, track bool, fn func(file) error) error {
 	if u.stream == ChangeStream {
-		manifests, err := s.changeManifests(ctx, u, limit)
+		manifests, err := s.changeManifests(ctx, u, limit, track)
 		if err != nil {
 			return err
 		}
@@ -194,7 +201,9 @@ func (s *Streamer) listManifests(ctx context.Context, u *unit, limit int, fn fun
 			return nil
 		}
 
-		s.stats.manifestsFound.Add(1)
+		if track {
+			s.stats.manifestsFound.Add(1)
+		}
 
 		if err := fn(f); err != nil {
 			return err

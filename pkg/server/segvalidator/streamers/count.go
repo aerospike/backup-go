@@ -180,6 +180,26 @@ func (uc *unitCount) wait(ctx context.Context) (byDir map[string]int, ok bool, e
 	return uc.dirs, true, nil
 }
 
+// total waits for the unit to be counted and returns the number of segments it
+// holds. ok is false when the count gave up on the unit, which leaves the
+// number unknown.
+func (uc *unitCount) total(ctx context.Context) (segments int64, ok bool, err error) {
+	select {
+	case <-uc.done:
+	case <-ctx.Done():
+		return 0, false, ctx.Err()
+	}
+
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+
+	if uc.gaveUp {
+		return 0, false, nil
+	}
+
+	return uc.segments + uc.loose, true, nil
+}
+
 // release lets go of the segments of each directory once the unit is named.
 func (uc *unitCount) release() {
 	uc.mu.Lock()

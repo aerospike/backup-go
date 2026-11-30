@@ -19,8 +19,8 @@ type IssueKind string
 
 const (
 	// IssueKindSegment is an issue of one segment: one that is missing, that
-	// cannot be read, that does not match what its manifest records, or,
-	// when segments are parsed, that does not parse.
+	// is larger than a segment can be, that does not match what its manifest
+	// records, or, when segments are parsed, that does not parse.
 	IssueKindSegment IssueKind = "segment"
 	// IssueKindManifest is an issue of a manifest as a whole: one a restore
 	// cannot read, whose segments do not add up to what it records, or a

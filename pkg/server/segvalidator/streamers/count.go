@@ -374,6 +374,13 @@ listing:
 		err = ctx.Err()
 	}
 
+	// Why the count failed is recorded before the units it did not get
+	// through are given up on, so a unit waiting for its count finds it.
+	if err != nil {
+		// What was counted is kept for the estimate of what was not.
+		s.stats.countFailed(err)
+	}
+
 	// The units the count did not get through are given up on, so nothing
 	// waits for them.
 	for _, uc := range counts {
@@ -381,9 +388,6 @@ listing:
 	}
 
 	if err != nil {
-		// What was counted is kept for the estimate of what was not.
-		s.stats.countFailed(err)
-
 		return
 	}
 

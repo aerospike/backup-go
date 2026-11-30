@@ -135,6 +135,8 @@ func cleanPrefix(prefix string) (string, error) {
 		return "", nil
 	case leavesRoot(cleaned):
 		return "", fmt.Errorf("%w: path %q points outside the storage", errclass.ErrInvalidConfig, prefix)
+	case len(cleaned) > maxKeyLength || strings.ContainsFunc(cleaned, unicode.IsControl):
+		return "", fmt.Errorf("%w: path %q is no key prefix a storage holds", errclass.ErrInvalidConfig, prefix)
 	default:
 		return cleaned, nil
 	}
@@ -365,8 +367,10 @@ func decodePartition(dec *json.Decoder, out *string) error {
 		return nil
 	}
 
+	// A number names a partition and a string a directory, whatever the
+	// string holds: a quoted number is a name too.
 	var number json.Number
-	if err := json.Unmarshal(raw, &number); err == nil {
+	if len(raw) > 0 && raw[0] != '"' && json.Unmarshal(raw, &number) == nil {
 		digits := number.String()
 
 		id, ok := parsePartitionID(digits)
@@ -492,7 +496,9 @@ func (m manifestSegment) check() error {
 func (m manifestSegment) resolve(prefix, data, partition string) (string, error) {
 	name := strings.TrimSpace(m.SegmentName)
 
-	var resolved string
+	// named is the part of the path the manifest says, which is what is held
+	// to the names a storage holds; the rest is the layout of the backup.
+	var resolved, named string
 
 	switch {
 	case name == "":
@@ -500,17 +506,18 @@ func (m manifestSegment) resolve(prefix, data, partition string) (string, error)
 	case name == currentDir || name == parentDir:
 		return "", fmt.Errorf("%w: segment %q points outside the storage", ErrManifestUnusable, name)
 	case strings.Contains(name, "/"):
-		cleaned := path.Clean(name)
-		if path.IsAbs(cleaned) || leavesRoot(cleaned) {
+		named = path.Clean(name)
+		if path.IsAbs(named) || leavesRoot(named) {
 			return "", fmt.Errorf("%w: segment %q points outside the storage", ErrManifestUnusable, name)
 		}
 
-		resolved = path.Join(prefix, cleaned)
+		resolved = path.Join(prefix, named)
 	default:
-		resolved = path.Join(data, partition, name)
+		named = path.Join(partition, name)
+		resolved = path.Join(data, named)
 	}
 
-	if !isStoragePath(resolved) {
+	if !isStoragePath(named) || len(resolved) > maxKeyLength {
 		return "", fmt.Errorf("%w: segment %q is no name a storage holds", ErrManifestUnusable, name)
 	}
 
@@ -524,16 +531,12 @@ const (
 	maxNameLength = 255
 )
 
-// isStoragePath reports whether a storage can hold an object at storagePath:
-// a key no longer than an object storage takes, with no control character
-// and no element longer than a file name. A path no storage holds says
-// something about the manifest naming it, rather than about the storage asked
-// for it.
+// isStoragePath reports whether a storage can hold an object at storagePath as
+// far as its elements go: no control character, and no element longer than a
+// file name. The length of the whole key is the caller's to check. A path no
+// storage holds says something about the manifest naming it, rather than about
+// the storage asked for it.
 func isStoragePath(storagePath string) bool {
-	if len(storagePath) > maxKeyLength {
-		return false
-	}
-
 	for elem := range strings.SplitSeq(storagePath, "/") {
 		if !isName(elem) {
 			return false

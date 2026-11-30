@@ -37,6 +37,8 @@ const (
 	testObjectKey = "bk/ns/ns1/query-stream/manifest/0-7-0000181197010-0.json"
 	// testETag is the version of the object.
 	testETag = `"v1"`
+	// testBodyPattern is what the object is made of.
+	testBodyPattern = "0123456789"
 )
 
 // flakyBucket serves one object, breaking off the first breaks downloads of
@@ -52,12 +54,14 @@ type flakyBucket struct {
 	// serves the whole object for one, noETag serves no version, and
 	// endEarly ends a broken body with a clean end after its error, as a
 	// connection that is gone does. short serves half of the object and ends
-	// cleanly.
+	// cleanly, and wrongRange serves the rest of it under a Content-Range of
+	// another range.
 	failResume  bool
 	ignoreRange bool
 	noETag      bool
 	endEarly    bool
 	short       bool
+	wrongRange  bool
 
 	mu     sync.Mutex
 	ranges []string
@@ -116,6 +120,10 @@ func (f *flakyBucket) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...f
 		ContentLength: aws.Int64(int64(len(rest))),
 	}
 
+	if f.wrongRange && from > 0 {
+		out.ContentRange = aws.String(fmt.Sprintf("bytes 0-%d/%d", len(f.body)-1, len(f.body)))
+	}
+
 	if !f.noETag {
 		out.ETag = aws.String(testETag)
 	}
@@ -152,7 +160,7 @@ func (r errorReader) Read([]byte) (int, error) {
 func TestS3Store_DownloadIsRetried(t *testing.T) {
 	t.Parallel()
 
-	body := []byte(strings.Repeat("0123456789", 100))
+	body := []byte(strings.Repeat(testBodyPattern, 100))
 	fast := models.NewRetryPolicy(0, 1, 2)
 
 	tests := []struct {
@@ -205,7 +213,7 @@ func TestS3Store_DownloadIsRetried(t *testing.T) {
 func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 	t.Parallel()
 
-	body := []byte(strings.Repeat("0123456789", 100))
+	body := []byte(strings.Repeat(testBodyPattern, 100))
 	fast := models.NewRetryPolicy(0, 1, 2)
 
 	tests := []struct {
@@ -220,6 +228,11 @@ func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 			// is gone does, and resuming it fails.
 			name:       "resume failing",
 			giveBucket: func() *flakyBucket { return &flakyBucket{breaks: 1, failResume: true, endEarly: true} },
+			givePolicy: fast,
+		},
+		{
+			name:       "range served under another content range",
+			giveBucket: func() *flakyBucket { return &flakyBucket{breaks: 1, wrongRange: true} },
 			givePolicy: fast,
 		},
 		{

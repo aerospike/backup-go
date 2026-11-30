@@ -621,7 +621,7 @@ func stopErr(ctx context.Context, seg *streamers.Segment, err error) error {
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case errors.Is(err, errclass.ErrStorage):
-		return fmt.Errorf("failed to read segment %s: %w", seg.Path, err)
+		return fmt.Errorf("failed to check segment %s: %w", seg.Path, err)
 	default:
 		return nil
 	}

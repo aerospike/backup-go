@@ -388,8 +388,22 @@ func TestSegValidator_OneValidateAtATime(t *testing.T) {
 	require.Eventually(t, func() bool { return v.Progress().CheckedSegments == segments },
 		10*time.Second, time.Millisecond, "first run checked its segments")
 
-	_, err := v.Validate(t.Context(), CheckAll)
-	require.ErrorIs(t, err, streamers.ErrRunning)
+	// The second call returns at once; one let through would wait on the gate
+	// with the first, which the deadline turns into a failure.
+	second := make(chan error, 1)
+
+	go func() {
+		_, err := v.Validate(t.Context(), CheckAll)
+		second <- err
+	}()
+
+	select {
+	case err := <-second:
+		require.ErrorIs(t, err, streamers.ErrRunning)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "a Validate called while another goes on was not refused")
+	}
+
 	assert.EqualValues(t, segments, v.Progress().CheckedSegments, "progress of the run going on")
 
 	close(gate)

@@ -207,8 +207,10 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   in a sampled run too, where they described what the sample looked at. A sampled run now
   reports a partition with more manifests than the server restores, a namespace without query
   stream manifests and a change stream of more nodes than the server restores. A storage that
-  fails to list or serve a manifest fails the run, as it fails a full run. `WithScanLimit`
-  bounds only the listing the sample is drawn from. (BKRS-573)
+  fails to list or serve a manifest fails the run, as it fails a full run, and so does one that
+  fails to list the data of a stream whose manifests record no segment, as what the stream
+  holds cannot be told. `WithScanLimit` bounds only the listing the sample is drawn from.
+  (BKRS-573)
 - `pkg/server/segvalidator` writes the issues it finds to a writer instead of keeping them in
   the report. Before, the report held up to 1000 issues per list (`WithMaxIssues`), the
   streamer kept up to 100 manifest issues, and the rest were only counted. Now
@@ -267,10 +269,12 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - `pkg/server/segvalidator` took the `partition_id` of a manifest at its word, and a manifest
   naming its partition as a path, or a segment named `.` or `..`, could make it download an
   object outside the backup from S3. Such a manifest is now reported as unusable: a number has
-  to be a partition id, and a name one directory. So is a manifest naming a segment no storage
-  holds: a name with a control character, an element longer than 255 bytes, or a path longer
-  than 1024 bytes, which ended the run as a storage failure. A `partition_id` written as null is
-  one the manifest does not name. (BKRS-573)
+  to be a partition id, and a string one directory, a quoted number included. So is a manifest
+  naming a segment no storage holds: a name with a control character, an element longer than
+  255 bytes, or a key longer than 1024 bytes, which was reported as a broken segment. A
+  `partition_id` written as null is one the manifest does not name. A path given with
+  `streamers.WithPath` holding a control character or longer than 1024 bytes fails with
+  `ErrInvalidConfig`. (BKRS-573)
 - `pkg/server/segvalidator` reported every segment of a backup written under a path as missing:
   a manifest names its segments from that path down, leaving the path out, and the segments were
   looked for at the root of the storage. The segments a manifest names are now located below the

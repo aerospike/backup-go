@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -475,45 +476,73 @@ func TestCountManifestRecords_Canceled(t *testing.T) {
 }
 
 // A unit whose manifests record no segment may hold segments no manifest
-// counts. When the count of its segments gave up on it, that is not known, and
-// the records are taken to be short.
+// counts. When the count of its segments failed on it, what it holds is not
+// known: the storage failed to list it, and the count fails with that.
 func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 	t.Parallel()
 
+	b := newTestBackupTree(t, 0, 0, 0, 0)
+	b.queryPartition(testNS, 0, 0)
+
 	tests := []struct {
-		name        string
-		giveGaveUp  bool
-		wantPartial bool
+		name string
+		// giveCounts are the counts of the units, over before the records
+		// are counted, as they are in a run.
+		giveCounts func(units []unit) []*unitCount
+		wantErr    error
 	}{
-		{name: "counted, holds nothing"},
-		{name: "count gave up", giveGaveUp: true, wantPartial: true},
+		{name: "counted, holds nothing", giveCounts: countedUnits},
+		{
+			name: "count gave up",
+			giveCounts: func(units []unit) []*unitCount {
+				counts := newUnitCounts(units, false)
+				for _, uc := range counts {
+					uc.giveUp()
+				}
+
+				return counts
+			},
+			wantErr: errclass.ErrStorage,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			b := newTestBackupTree(t, 0, 0, 0, 0)
-			b.queryPartition(testNS, 0, 0)
-
 			s := newFaultyStreamer(t, b, func(*faultyStore) {})
 
 			units, _, err := s.restoredUnits(t.Context())
 			require.NoError(t, err)
 
-			// The count runs alongside in a real run; here it is over before
-			// the records are counted, having listed every directory empty or
-			// having given up.
-			counts := countedUnits(units)
-			if tt.giveGaveUp {
-				counts = newUnitCounts(units, false)
-				for _, uc := range counts {
-					uc.giveUp()
-				}
+			err = s.countManifestRecords(t.Context(), units, tt.giveCounts(units))
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+
+				return
 			}
 
-			require.NoError(t, s.countManifestRecords(t.Context(), units, counts))
-			assert.Equal(t, tt.wantPartial, s.Stats().ManifestRecordsPartial, msgManifestRecords)
+			require.NoError(t, err)
+			assert.False(t, s.Stats().ManifestRecordsPartial, msgManifestRecords)
 		})
 	}
+}
+
+// A sampled run fails when the storage fails to list the data of a stream whose
+// manifests record no segment, as what the stream holds cannot be told.
+func TestStreamSample_CountFailureOnAStreamWithoutRecordedSegmentsFailsTheRun(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBackupTree(t, 2, 1, 0, 0)
+	b.changeNode(testNS, testNode, 0)
+	b.put(path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), testNode, dataDir, "x.seg"),
+		segmentBody(16))
+
+	s := newFaultyStreamer(t, b, func(st *faultyStore) {
+		st.failFiles = failingOn(path.Join(string(ChangeStream), testNode, dataDir))
+	})
+
+	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) })
+	require.ErrorIs(t, err, errclass.ErrStorage)
+	require.ErrorIs(t, err, errStorage)
 }

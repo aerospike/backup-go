@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	"github.com/aerospike/backup-go/errclass"
 )
@@ -306,7 +307,9 @@ func (l *localStore) open(ctx context.Context, storagePath string) (io.ReadClose
 	l.limit.release()
 
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	// A path longer than the system takes names no file, as a key longer than
+	// a bucket takes names no object.
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG):
 		return nil, fmt.Errorf("%w: %s", ErrSegmentMissing, storagePath)
 	case err != nil:
 		return nil, fmt.Errorf("%w: open %s: %w", errclass.ErrStorage, storagePath, err)

@@ -32,6 +32,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testDataDir is the data directory the segments of the resolve tests sit in.
+const testDataDir = "bk/data"
+
 // A manifest error is an issue of the manifest only when its bytes caused it
 // and the run did not stop the read.
 func TestIsManifestIssue(t *testing.T) {
@@ -87,6 +90,9 @@ func TestDecodeManifest_PartitionNamesOneDirectory(t *testing.T) {
 		{name: "empty name", give: `""`, wantErr: true},
 		// A partition written as null is one the manifest does not name.
 		{name: "null", give: `null`},
+		// A string names a directory, whatever it holds.
+		{name: "quoted number", give: `"12"`, want: "12"},
+		{name: "quoted number out of range", give: `"4096"`, want: "4096"},
 	}
 
 	for _, tt := range tests {
@@ -128,19 +134,100 @@ func TestManifestSegment_ResolveRefusesNamesNoStorageHolds(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := manifestSegment{SegmentName: tt.give}.resolve("", "bk/data", "p0")
+			_, err := manifestSegment{SegmentName: tt.give}.resolve("", testDataDir, "p0")
 			require.ErrorIs(t, err, ErrManifestUnusable)
 		})
 	}
 }
 
-// A segment named the way the server names one is resolved.
+// A segment named the way the server names one is resolved, below a path the
+// backup was written under whatever its elements are, as long as the whole key
+// is one a storage holds.
 func TestManifestSegment_ResolveTakesServerNames(t *testing.T) {
 	t.Parallel()
 
-	got, err := manifestSegment{SegmentName: "7-0000000001-00000a.seg"}.resolve("", "bk/data", "p0")
-	require.NoError(t, err)
-	assert.Equal(t, "bk/data/p0/7-0000000001-00000a.seg", got)
+	const name = "7-0000000001-00000a.seg"
+
+	longElement := strings.Repeat("a", maxNameLength+1)
+
+	tests := []struct {
+		name    string
+		give    string
+		prefix  string
+		data    string
+		want    string
+		wantErr bool
+	}{
+		{name: "bare name", give: name, data: testDataDir, want: testDataDir + "/p0/" + name},
+		{
+			name: "under a path with a long element", give: name,
+			data: longElement + "/" + testDataDir, want: longElement + "/" + testDataDir + "/p0/" + name,
+		},
+		{
+			name: "full path under a path with a long element", give: "bk/" + name,
+			prefix: longElement, want: longElement + "/bk/" + name,
+		},
+		{
+			name: "key longer than a storage takes", give: name,
+			data: strings.Repeat(longElement+"/", 4), wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := manifestSegment{SegmentName: tt.give}.resolve(tt.prefix, tt.data, "p0")
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrManifestUnusable)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// The path a backup was written under is held to what a key prefix can be: no
+// control character and no longer than a key, whatever the length of its
+// elements.
+func TestCleanPrefix_RefusesPrefixesNoStorageHolds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		give    string
+		wantErr bool
+	}{
+		{name: "long element", give: strings.Repeat("a", maxNameLength+1) + "/backups"},
+		{name: "control character", give: "back\x01ups", wantErr: true},
+		{name: "longer than a key", give: strings.Repeat("a", maxKeyLength+1), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := cleanPrefix(tt.give)
+			if tt.wantErr {
+				require.ErrorIs(t, err, errclass.ErrInvalidConfig)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A path longer than the system takes names no file of a local storage.
+func TestLocalStore_NameTooLongIsNoSegment(t *testing.T) {
+	t.Parallel()
+
+	_, err := (&localStore{root: t.TempDir()}).open(t.Context(), strings.Repeat("a", maxNameLength+1)+".seg")
+	require.ErrorIs(t, err, ErrSegmentMissing)
 }
 
 // What a manifest says beyond its segments is walked over, however it nests,

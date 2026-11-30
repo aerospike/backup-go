@@ -51,15 +51,16 @@ const (
 	fieldPendingQCap        = "pending_q_cap"
 	fieldSourceConsistency  = "source_consistency"
 
-	fieldTotal           = "total"
-	fieldApplied         = "applied"
-	fieldDeletes         = "deletes"
-	fieldFiltered        = "filtered"
-	fieldFilteredNotOurs = "filtered_not_ours"
-	fieldFilterExits     = "filter_exits"
-	fieldExitShadowed    = "exit_shadowed"
-	fieldExitCapHit      = "exit_cap_hit"
-	fieldFailed          = "failed"
+	fieldTotal             = "total"
+	fieldApplied           = "applied"
+	fieldDeletes           = "deletes"
+	fieldFiltered          = "filtered"
+	fieldFilteredNotOurs   = "filtered_not_ours"
+	fieldFilterExits       = "filter_exits"
+	fieldExitShadowed      = "exit_shadowed"
+	fieldGenerationSkipped = "generation_skipped"
+	fieldExitCapHit        = "exit_cap_hit"
+	fieldFailed            = "failed"
 
 	fieldOutstanding       = "outstanding"
 	fieldMaxInflight       = "max-inflight"
@@ -134,8 +135,8 @@ type ResponseRestoreState struct {
 
 	// Record counters, reported by both modes. A record read lands in one of
 	// the buckets Applied, Filtered and Failed once its outcome is final.
-	// Deletes is a part of Applied; FilteredNotOurs, FilterExits and
-	// ExitShadowed are parts of Filtered.
+	// Deletes is a part of Applied; FilteredNotOurs, FilterExits,
+	// ExitShadowed and GenerationSkipped are parts of Filtered.
 
 	// Total is the sum of Applied, Filtered and Failed. It can fall short of
 	// the records read: records in flight or abandoned on a stop are in no
@@ -158,6 +159,10 @@ type ResponseRestoreState struct {
 	// ExitShadowed counts the records of Filtered that are older copies an
 	// exit tombstone kept out. Only a cold restore reports it.
 	ExitShadowed uint64
+	// GenerationSkipped counts the records of Filtered left as they are
+	// because the live record's generation is not lower than the backup
+	// copy's. Only a fuzzy restore reports it.
+	GenerationSkipped uint64
 	// Failed counts the records that failed, the ones a fuzzy restore
 	// tolerates with IgnoreRecordError included.
 	Failed uint64
@@ -281,6 +286,7 @@ func (s *ResponseRestoreState) parseFields(r InfoMap) {
 		infoFieldOf(fieldFilteredNotOurs, &s.FilteredNotOurs),
 		infoFieldOf(fieldFilterExits, &s.FilterExits),
 		infoFieldOf(fieldExitShadowed, &s.ExitShadowed),
+		infoFieldOf(fieldGenerationSkipped, &s.GenerationSkipped),
 		infoFieldOf(fieldFailed, &s.Failed),
 		infoFieldOf(fieldOutstanding, &s.Outstanding),
 		infoFieldOf(fieldRecsPerSec, &s.RecsPerSec),
@@ -500,6 +506,7 @@ func (s *ResponseRestoreState) add(n *ResponseRestoreState) {
 	s.FilteredNotOurs += n.FilteredNotOurs
 	s.FilterExits += n.FilterExits
 	s.ExitShadowed += n.ExitShadowed
+	s.GenerationSkipped += n.GenerationSkipped
 	s.Failed += n.Failed
 	s.Outstanding += n.Outstanding
 	s.RecsPerSec += n.RecsPerSec

@@ -92,7 +92,7 @@ const (
 		"last_lap_ms=-:error_reason=aborted by operator:abort_origin=operator"
 	specRestoreFuzzy = "job-id=r2:ns=test:kind=fuzzy:state=ACTIVE:restore-rps=0:restore-worker-threads=8:" +
 		"restore-download-threads=8:ns_state=NONE:start_time=2026-11-04 14.00.00.000 UTC:" +
-		"finish_time=-:total=5400211:applied=5400100:deletes=310:filtered=100:failed=11:" +
+		"finish_time=-:total=5400211:applied=5400100:deletes=310:filtered=100:generation_skipped=60:failed=11:" +
 		"recs_per_sec=120000:ignore-record-error=true:outstanding=480:max-inflight=500:" +
 		"covered=900:cluster_wide=2700:progress_pct=65.90:source_consistency=strict:" +
 		"backup-id=incr-1105:backup_entry=1:backup_entries=2:delete_absent=4:last_lap_ms=205"
@@ -364,6 +364,7 @@ func TestParseStatusResponse_Restore(t *testing.T) {
 				Applied:                5400100,
 				Deletes:                310,
 				Filtered:               100,
+				GenerationSkipped:      60,
 				Failed:                 11,
 				Outstanding:            480,
 				MaxInflight:            500,

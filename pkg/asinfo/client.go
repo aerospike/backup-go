@@ -16,11 +16,13 @@ package asinfo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
+	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
@@ -130,6 +132,49 @@ var (
 
 	secretAgentValRegex = regexp.MustCompile(`(.+?)=secrets:(.+?):(.+?)`)
 )
+
+// ResultCode returns the Aerospike result code that err carries, or false if
+// it carries none. Use it in a [models.RetryPolicy.ShouldRetry] predicate to
+// stop retrying codes such as [atypes.PARAMETER_ERROR].
+//
+// A server answer to an info command ("ERROR:<code>:<message>") takes
+// precedence over a client error; for a joined error, the first code found
+// depth-first wins. For a client error it is the code of the outermost
+// [a.AerospikeError].
+func ResultCode(err error) (atypes.ResultCode, bool) {
+	if code, ok := answerCode(err); ok {
+		return code, true
+	}
+
+	if aErr, ok := errors.AsType[*a.AerospikeError](err); ok {
+		return aErr.ResultCode, true
+	}
+
+	return 0, false
+}
+
+// answerCode returns the result code of the first server answer with a code
+// in the tree of err, walked depth-first like errors.As does.
+func answerCode(err error) (atypes.ResultCode, bool) {
+	//nolint:errorlint // errors.As stops at the first *cmdRespError; the walk must go past ones without a code.
+	if respErr, ok := err.(*cmdRespError); ok && respErr.code != cmdRespNoCode {
+		return atypes.ResultCode(respErr.code), true
+	}
+
+	//nolint:errorlint // Unwraps by hand to continue the walk that errors.As cannot do, see above.
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return answerCode(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			if code, ok := answerCode(e); ok {
+				return code, true
+			}
+		}
+	}
+
+	return 0, false
+}
 
 // infoGetter defines the methods for doing info requests with the Aerospike database.
 // Is used for tests.

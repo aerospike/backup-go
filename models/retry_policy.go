@@ -28,6 +28,11 @@ import (
 // jitterPercent is the fraction of the calculated delay used as +-jitter.
 const jitterPercent = 0.1
 
+// ErrNotRetryable is wrapped by the error of [RetryPolicy.Do] when it stopped
+// before using up its attempts because [RetryPolicy.ShouldRetry] rejected the
+// error of an attempt. That error stays in the chain too.
+var ErrNotRetryable = errors.New("error is not retryable")
+
 // RetryPolicy defines the configuration for retry attempts in case of failures.
 type RetryPolicy struct {
 	// BaseTimeout is the initial delay between retry attempts.
@@ -42,20 +47,30 @@ type RetryPolicy struct {
 	// the first attempt, so the operation runs at most MaxRetries+1 times.
 	// If set to 0, no retries will be performed.
 	MaxRetries uint
+
+	// ShouldRetry reports whether an error is worth another attempt. If it
+	// returns false, Do stops and returns an error wrapping both err and
+	// [ErrNotRetryable]. If nil, every error is retried. It must be safe for
+	// concurrent use.
+	ShouldRetry func(err error) bool `json:"-" yaml:"-"`
 }
 
 // NewRetryPolicy returns new configuration for retry attempts in case of failures.
-func NewRetryPolicy(baseTimeout time.Duration, multiplier float64, maxRetries uint) *RetryPolicy {
+// A nil shouldRetry retries every error, see [RetryPolicy.ShouldRetry].
+func NewRetryPolicy(
+	baseTimeout time.Duration, multiplier float64, maxRetries uint, shouldRetry func(err error) bool,
+) *RetryPolicy {
 	return &RetryPolicy{
 		BaseTimeout: baseTimeout,
 		Multiplier:  multiplier,
 		MaxRetries:  maxRetries,
+		ShouldRetry: shouldRetry,
 	}
 }
 
 // NewDefaultRetryPolicy returns a new RetryPolicy with default values.
 func NewDefaultRetryPolicy() *RetryPolicy {
-	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3)
+	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3, nil)
 }
 
 // Validate checks retry policy values.
@@ -83,6 +98,16 @@ func (p *RetryPolicy) totalAttempts() uint {
 	}
 
 	return p.MaxRetries + 1
+}
+
+// shouldRetry reports whether err is worth another attempt. Without a
+// ShouldRetry predicate every error is.
+func (p *RetryPolicy) shouldRetry(err error) bool {
+	if p == nil || p.ShouldRetry == nil {
+		return true
+	}
+
+	return p.ShouldRetry(err)
 }
 
 // wait blocks for the backoff that precedes the attempt: nothing before the
@@ -138,7 +163,9 @@ func retryJitter(baseDelay time.Duration) time.Duration {
 
 // Do executes the operation with automatic retry logic.
 // The operation is retried up to MaxRetries times with exponential backoff and jitter.
-// Returns operation error if all retries are exhausted.
+// Once all attempts are used up, it returns an error that wraps the error of
+// the last one. If ShouldRetry rejects the error of an attempt that has retries
+// left, it returns at once with an error that also wraps [ErrNotRetryable].
 // The operation is not executed if ctx is already canceled.
 func (p *RetryPolicy) Do(ctx context.Context, operation func() error) error {
 	var lastErr error
@@ -155,6 +182,12 @@ func (p *RetryPolicy) Do(ctx context.Context, operation func() error) error {
 		lastErr = operation()
 		if lastErr == nil {
 			return nil
+		}
+
+		// A done ctx is left to the next wait, so that a canceled Do fails the
+		// same way whatever the predicate says.
+		if attempt+1 < totalAttempts && ctx.Err() == nil && !p.shouldRetry(lastErr) {
+			return fmt.Errorf("failed after %d attempt(s): %w: %w", attempt+1, ErrNotRetryable, lastErr)
 		}
 	}
 

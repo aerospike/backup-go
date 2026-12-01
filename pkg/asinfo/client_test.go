@@ -24,6 +24,7 @@ import (
 	"time"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
+	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
 	"github.com/aerospike/backup-go/pkg/asinfo/mocks"
@@ -1142,7 +1143,7 @@ func TestClient_randomNodeErrorIsPreserved(t *testing.T) {
 			mockNodeGetter := mocks.NewMockNodeGetter(t)
 			mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrClusterIsEmpty)
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 			err := tt.run(t.Context(), ic)
 			require.Error(t, err)
@@ -2087,7 +2088,7 @@ func TestClient_AbortServerBackup(t *testing.T) {
 	mockNodeGetter := mocks.NewMockNodeGetter(t)
 	mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam).Maybe()
 
-	ic = newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+	ic = newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 	err = ic.AbortBackup(t.Context(), testBackupID)
 
@@ -2123,7 +2124,7 @@ func TestClient_AbortRestore(t *testing.T) {
 				mockNodeGetter := mocks.NewMockNodeGetter(t)
 				mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam)
 
-				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries))
+				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries, nil))
 
 				return ic, t.Context()
 			},
@@ -2148,7 +2149,7 @@ func TestClient_AbortRestore(t *testing.T) {
 
 				// The backoff must be long enough for the canceled context, and not
 				// the elapsed delay, to end the wait between the attempts.
-				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(time.Hour, 1, testMaxRetries))
+				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(time.Hour, 1, testMaxRetries, nil))
 
 				return ic, ctx
 			},
@@ -2579,7 +2580,7 @@ func TestClient_StartJobID(t *testing.T) {
 			mockNodeGetter := mocks.NewMockNodeGetter(t)
 			mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam).Times(testCalls)
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 			ids := make(map[string]struct{}, testCalls)
 
@@ -2658,7 +2659,7 @@ func TestClient_RetriesAreNotNested(t *testing.T) {
 			// A single inactive node keeps it going.
 			mockNodeGetter.EXPECT().GetNodes().Return([]*a.Node{{}}).Maybe()
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries, nil))
 
 			err := tt.call(t.Context(), ic)
 
@@ -3057,6 +3058,7 @@ func TestClient_sendStartBackup(t *testing.T) {
 		startErr         a.Error
 		statusErr        a.Error
 		wantErrIs        error
+		wantErrNotIs     error
 		name             string
 		startResp        string
 		statusResp       string
@@ -3084,11 +3086,12 @@ func TestClient_sendStartBackup(t *testing.T) {
 			wantErrIs: a.ErrNetTimeout,
 		},
 		{
-			name:        "start failed and the status is unavailable",
-			startErr:    a.ErrNetTimeout,
-			statusErr:   a.ErrNetwork,
-			wantErrIs:   a.ErrNetTimeout,
-			wantErrText: testStatusUnavailable,
+			name:         "start failed and the status is unavailable",
+			startErr:     a.ErrNetTimeout,
+			statusErr:    a.ErrNetwork,
+			wantErrIs:    a.ErrNetTimeout,
+			wantErrNotIs: a.ErrNetwork,
+			wantErrText:  testStatusUnavailable,
 		},
 		{
 			name:           "start failed and the node does not know the job",
@@ -3145,6 +3148,8 @@ func TestClient_sendStartBackup(t *testing.T) {
 			err := ic.sendStartBackup(node, testStartCmd, statusCmd, &attempts)
 			if tt.wantErrIs != nil {
 				require.ErrorIs(t, err, tt.wantErrIs)
+				// The status error is in the message only, not in the chain.
+				require.NotErrorIs(t, err, tt.wantErrNotIs)
 				require.ErrorContains(t, err, tt.wantErrText)
 
 				if tt.wantErrNotText != "" {
@@ -3191,6 +3196,7 @@ func TestClient_sendStartRestore(t *testing.T) {
 		startErr         a.Error
 		statusErr        a.Error
 		wantErrIs        error
+		wantErrNotIs     error
 		name             string
 		startResp        string
 		statusResp       string
@@ -3228,11 +3234,12 @@ func TestClient_sendStartRestore(t *testing.T) {
 			wantErrIs: a.ErrNetTimeout,
 		},
 		{
-			name:        "start failed and the status is unavailable",
-			startErr:    a.ErrNetTimeout,
-			statusErr:   a.ErrNetwork,
-			wantErrIs:   a.ErrNetTimeout,
-			wantErrText: testStatusUnavailable,
+			name:         "start failed and the status is unavailable",
+			startErr:     a.ErrNetTimeout,
+			statusErr:    a.ErrNetwork,
+			wantErrIs:    a.ErrNetTimeout,
+			wantErrNotIs: a.ErrNetwork,
+			wantErrText:  testStatusUnavailable,
 		},
 		{
 			name:           "start failed and the node does not know the job",
@@ -3289,6 +3296,8 @@ func TestClient_sendStartRestore(t *testing.T) {
 			err := ic.sendStartRestore(node, testStartCmd, statusCmd, &attempts)
 			if tt.wantErrIs != nil {
 				require.ErrorIs(t, err, tt.wantErrIs)
+				// The status error is in the message only, not in the chain.
+				require.NotErrorIs(t, err, tt.wantErrNotIs)
 				require.ErrorContains(t, err, tt.wantErrText)
 
 				if tt.wantErrNotText != "" {
@@ -3411,7 +3420,7 @@ func TestRetryOnPrincipal(t *testing.T) {
 				Return(map[string]string{tt.statusCmd: tt.statusResp}, nil).Once()
 
 			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
-			policy := models.NewRetryPolicy(time.Millisecond, 1, 1)
+			policy := models.NewRetryPolicy(time.Millisecond, 1, 1, nil)
 			principal := func() (infoGetter, error) { return node, nil }
 
 			err := retryOnPrincipal(t.Context(), policy, principal, func(n infoGetter, attempts *retryAttempts) error {
@@ -3460,7 +3469,7 @@ func TestRetryOnPrincipal_OutcomeUnknown(t *testing.T) {
 			t.Parallel()
 
 			node := mocks.NewMockinfoGetter(t)
-			policy := models.NewRetryPolicy(time.Millisecond, 1, uint(len(tt.give)-1))
+			policy := models.NewRetryPolicy(time.Millisecond, 1, uint(len(tt.give)-1), nil)
 
 			var attempt int
 
@@ -3506,6 +3515,61 @@ func TestRetryOnPrincipal_OutcomeUnknown(t *testing.T) {
 	}
 }
 
+// TestRetryOnPrincipal_ShouldRetry checks that a predicate built on ResultCode
+// stops a command the server refused at once, and that the failure still wraps
+// ErrOutcomeUnknown if an earlier attempt may have reached the server.
+func TestRetryOnPrincipal_ShouldRetry(t *testing.T) {
+	t.Parallel()
+
+	const testMaxRetries = 3
+
+	refused := &cmdRespError{code: int(atypes.PARAMETER_ERROR), err: errclass.ErrAerospike}
+	unanswered := fmt.Errorf("%w: %w", errclass.ErrAerospike,
+		&a.AerospikeError{ResultCode: atypes.TIMEOUT})
+
+	tests := []struct {
+		name        string
+		give        []error
+		wantUnknown bool
+	}{
+		{name: "refused", give: []error{refused}},
+		{name: "refused after an unanswered attempt", give: []error{unanswered, refused}, wantUnknown: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			node := mocks.NewMockinfoGetter(t)
+			policy := models.NewRetryPolicy(0, 1, testMaxRetries, nil)
+			policy.ShouldRetry = func(err error) bool {
+				code, ok := ResultCode(err)
+
+				return !ok || code != atypes.PARAMETER_ERROR
+			}
+
+			var attempt int
+
+			principal := func() (infoGetter, error) {
+				return node, nil
+			}
+
+			err := retryOnPrincipal(t.Context(), policy, principal, func(_ infoGetter, attempts *retryAttempts) error {
+				sendErr := tt.give[attempt]
+				attempt++
+
+				attempts.record(sendErr)
+
+				return sendErr
+			})
+
+			assert.Len(t, tt.give, attempt)
+			require.ErrorIs(t, err, models.ErrNotRetryable)
+			assert.Equal(t, tt.wantUnknown, errors.Is(err, ErrOutcomeUnknown))
+		})
+	}
+}
+
 // TestRetryOnPrincipal_OutcomeUnknownCanceled checks that a command canceled
 // while it waits to retry an unanswered attempt still wraps ErrOutcomeUnknown,
 // next to the cancellation.
@@ -3517,7 +3581,7 @@ func TestRetryOnPrincipal_OutcomeUnknownCanceled(t *testing.T) {
 
 	node := mocks.NewMockinfoGetter(t)
 	// The backoff outlasts the test, so only the cancellation ends the wait.
-	policy := models.NewRetryPolicy(time.Hour, 1, 2)
+	policy := models.NewRetryPolicy(time.Hour, 1, 2, nil)
 	principal := func() (infoGetter, error) { return node, nil }
 
 	var sent int
@@ -3653,7 +3717,7 @@ func TestOpenRestoreWithRetry(t *testing.T) {
 				Return(map[string]string{testRestoreOpenCmd: testRestoreNotGated}, nil).Once()
 
 			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
-			policy := models.NewRetryPolicy(time.Millisecond, 1, 1)
+			policy := models.NewRetryPolicy(time.Millisecond, 1, 1, nil)
 			principal := func() (infoGetter, error) { return node, nil }
 
 			err := retryOnPrincipal(t.Context(), policy, principal,
@@ -4115,10 +4179,155 @@ func TestClient_GetClusterStableNoNodes(t *testing.T) {
 	mockNodeGetter := mocks.NewMockNodeGetter(t)
 	mockNodeGetter.EXPECT().GetNodes().Return(nil).Once()
 
-	ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+	ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 	got, err := ic.GetClusterStable(t.Context(), testStableNamespace, false)
 
 	require.ErrorIs(t, err, errNoNodesAvailable)
 	assert.False(t, got)
+}
+
+func TestResultCode(t *testing.T) {
+	t.Parallel()
+
+	const (
+		testCmd        = "restore-start"
+		testParamErr   = "ERROR:4:'nodes' is not a restore parameter"
+		testNotAuthErr = "ERROR:80:not authenticated"
+	)
+
+	notAuthenticated := &a.AerospikeError{ResultCode: atypes.NOT_AUTHENTICATED}
+
+	// bareAnswer returns the error parsed from the answer resp; answer wraps it
+	// once more, so its error sits one level deeper in a tree.
+	bareAnswer := func(resp string) error {
+		_, err := parseResultResponse(testCmd, map[string]string{testCmd: resp})
+
+		return err
+	}
+
+	answer := func(resp string) error {
+		return fmt.Errorf("failed to start restore: %w", bareAnswer(resp))
+	}
+
+	tests := []struct {
+		name     string
+		give     error
+		wantCode atypes.ResultCode
+		wantOK   bool
+	}{
+		{
+			name:     "parameter error answer",
+			give:     answer(testParamErr),
+			wantCode: atypes.PARAMETER_ERROR,
+			wantOK:   true,
+		},
+		{name: "answer without a code", give: answer(testErrNoCode)},
+		{
+			name:     "client error",
+			give:     fmt.Errorf("%w: %w", errclass.ErrAerospike, notAuthenticated),
+			wantCode: atypes.NOT_AUTHENTICATED,
+			wantOK:   true,
+		},
+		{
+			name:     "answer without a code joined with a client error",
+			give:     errors.Join(answer(testErrNoCode), notAuthenticated),
+			wantCode: atypes.NOT_AUTHENTICATED,
+			wantOK:   true,
+		},
+		{
+			name:     "answer without a code joined with an answer with one",
+			give:     errors.Join(answer(testErrNoCode), answer(testParamErr)),
+			wantCode: atypes.PARAMETER_ERROR,
+			wantOK:   true,
+		},
+		{
+			name:     "answer decides over an earlier client error",
+			give:     errors.Join(notAuthenticated, answer(testParamErr)),
+			wantCode: atypes.PARAMETER_ERROR,
+			wantOK:   true,
+		},
+		{
+			name:     "first of two answers with a code decides",
+			give:     errors.Join(answer(testParamErr), answer(testNotAuthErr)),
+			wantCode: atypes.PARAMETER_ERROR,
+			wantOK:   true,
+		},
+		{
+			name:     "deeper earlier answer decides over a shallower later one",
+			give:     errors.Join(answer(testParamErr), bareAnswer(testNotAuthErr)),
+			wantCode: atypes.PARAMETER_ERROR,
+			wantOK:   true,
+		},
+		{name: "exported client error value", give: a.ErrNotAuthenticated},
+		{name: "other error", give: errclass.ErrAerospike},
+		{name: "nil error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, ok := ResultCode(tt.give)
+
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantCode, code)
+		})
+	}
+}
+
+// TestResultCode_startWithUnavailableStatus checks that a failed job start
+// reports the result code of the start, not the one of the status lookup that
+// followed it.
+func TestResultCode_startWithUnavailableStatus(t *testing.T) {
+	t.Parallel()
+
+	const (
+		testStartCmd  = "start"
+		testStatusErr = "ERROR:4:status is not readable"
+	)
+
+	type sendFunc func(ic *Client, node infoGetter, statusCmd string, attempts *retryAttempts) error
+
+	tests := []struct {
+		name      string
+		statusCmd string
+		send      sendFunc
+	}{
+		{
+			name:      "backup",
+			statusCmd: testBackupStatusCmd,
+			send: func(ic *Client, node infoGetter, statusCmd string, attempts *retryAttempts) error {
+				return ic.sendStartBackup(node, testStartCmd, statusCmd, attempts)
+			},
+		},
+		{
+			name:      "restore",
+			statusCmd: testRestoreStatusCmd,
+			send: func(ic *Client, node infoGetter, statusCmd string, attempts *retryAttempts) error {
+				return ic.sendStartRestore(node, testStartCmd, statusCmd, attempts)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			node := mocks.NewMockinfoGetter(t)
+			node.EXPECT().RequestInfo(testInfoPolicy, []string{testStartCmd}).
+				Return(nil, &a.AerospikeError{ResultCode: atypes.TIMEOUT}).Once()
+			node.EXPECT().RequestInfo(testInfoPolicy, []string{tt.statusCmd}).
+				Return(map[string]string{tt.statusCmd: testStatusErr}, nil).Once()
+
+			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
+
+			err := tt.send(ic, node, tt.statusCmd, &retryAttempts{})
+			require.Error(t, err)
+
+			code, ok := ResultCode(err)
+			require.True(t, ok)
+			assert.Equal(t, atypes.TIMEOUT, code)
+		})
+	}
 }

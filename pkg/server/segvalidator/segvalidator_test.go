@@ -166,7 +166,10 @@ func stubQueryManifestPath(partition, n int) string {
 type stubStreamer struct {
 	payload   []byte
 	streamErr error
-	openFunc  func(path string) (io.ReadCloser, error)
+	// startErr fails a run before it starts, as a streamer serving another
+	// run does, leaving what it reports as it was.
+	startErr error
+	openFunc func(path string) (io.ReadCloser, error)
 	// missing are the paths the storage does not hold.
 	missing map[string]bool
 	// recordedSize is the size the manifests claim, when it differs from the
@@ -256,10 +259,27 @@ func (s *stubStreamer) StreamSample(
 func (s *stubStreamer) run(
 	ctx context.Context, count int, all bool, out chan<- streamers.Segment, handlers streamers.Handlers,
 ) error {
+	if s.startErr != nil {
+		close(out)
+
+		return s.startErr
+	}
+
 	s.named.Store(false)
 	s.countDone.Store(s.countGate == nil && !s.noCount)
 
+	// The run is over once the count is, which the deferred calls run in.
+	defer func() {
+		if handlers.Finished != nil {
+			stats := s.Stats()
+			handlers.Finished(&stats)
+		}
+	}()
 	defer func() { s.countDone.Store(!s.noCount) }()
+
+	if handlers.Started != nil {
+		handlers.Started()
+	}
 
 	if err := s.handOver(handlers); err != nil {
 		close(out)
@@ -877,6 +897,48 @@ func TestSegValidator_StorageFailureEndsTheRun(t *testing.T) {
 	}
 }
 
+// A run the caller stops fails with the error of its context, not with the
+// storage failure the streamer reports of a read the stop broke off.
+func TestSegValidator_StoppedRunIsNoStorageFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 1)
+	streamer.streamErr = fmt.Errorf("%w: connection reset", errclass.ErrStorage)
+
+	_, err := newTestSegValidator(t, streamer).Validate(ctx, CheckAll)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, errclass.ErrStorage)
+}
+
+// What the streamer reported of a run once it was over is what the run keeps,
+// whatever the streamer reports once another run started on it.
+func TestSegValidator_RunKeepsWhatItsStreamerReported(t *testing.T) {
+	t.Parallel()
+
+	const segments = 3
+
+	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), segments)
+	v := newTestSegValidator(t, streamer)
+
+	report, err := v.Validate(t.Context(), CheckAll)
+	require.NoError(t, err)
+	require.EqualValues(t, segments, report.TotalSegments)
+
+	// Another run starting on the streamer clears what it reports.
+	streamer.named.Store(false)
+	streamer.namedCount.Store(0)
+	streamer.countDone.Store(false)
+
+	p := v.Progress()
+	assert.EqualValues(t, segments, p.SegmentsToCheck, "segments to check of the run over")
+	assert.False(t, p.SegmentsToCheckEstimated, "segments to check of the run over estimated")
+	assert.True(t, p.CountDone, "count of the run over")
+	assert.InDelta(t, 100, p.Pct, 0, msgRunOver)
+}
+
 // Every issue is written out, however many there are: nothing caps them.
 func TestSegValidator_EveryIssueIsWritten(t *testing.T) {
 	t.Parallel()
@@ -1205,6 +1267,7 @@ func TestProgressOf(t *testing.T) {
 		checked    int64
 		skipped    int64
 		sampleSize int
+		over       bool
 		stats      streamers.Stats
 		want       models.ValidationProgress
 	}{
@@ -1326,6 +1389,7 @@ func TestProgressOf(t *testing.T) {
 			name:       "named segments are exact and missing ones do not exceed 100",
 			checked:    6,
 			sampleSize: CheckAll,
+			over:       true,
 			stats: streamers.Stats{
 				Named: true, Segments: 6, SegmentsCounted: 5, SegmentsEstimate: 5,
 				DirectoriesToCount: 1, DirectoriesCounted: 1, CountDone: true,
@@ -1339,8 +1403,40 @@ func TestProgressOf(t *testing.T) {
 		{
 			name:       "a run naming nothing has nothing to check",
 			sampleSize: 10,
+			over:       true,
 			stats:      streamers.Stats{Named: true, CountDone: true},
 			want:       models.ValidationProgress{CheckedPct: 100, CountedPct: 100, CountDone: true, Pct: 100},
+		},
+		{
+			// A sampled run still reads the manifests of the whole backup
+			// once the sample is checked and the count is done.
+			name:       "every segment checked and counted is not the end of a run",
+			checked:    10,
+			sampleSize: 10,
+			stats: streamers.Stats{
+				Named: true, Segments: 10, SegmentsCounted: 30, DirectoriesToCount: 3, DirectoriesCounted: 3,
+				CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 10, SegmentsToCheck: 10, CheckedPct: 100,
+				SegmentsCounted: 30, DirectoriesToCount: 3, DirectoriesCounted: 3, CountedPct: 100,
+				CountDone: true, Pct: 99.99,
+			},
+		},
+		{
+			// The count leaves out the segments the storage lost, which a
+			// full run still names and checks.
+			name:       "a full run checking more than the count is not done",
+			checked:    5,
+			sampleSize: CheckAll,
+			stats: streamers.Stats{
+				SegmentsCounted: 5, SegmentsEstimate: 5, DirectoriesToCount: 1, DirectoriesCounted: 1, CountDone: true,
+			},
+			want: models.ValidationProgress{
+				CheckedSegments: 5, SegmentsToCheck: 5, SegmentsToCheckEstimated: true, CheckedPct: 100,
+				SegmentsCounted: 5, DirectoriesToCount: 1, DirectoriesCounted: 1, CountedPct: 100,
+				CountDone: true, Pct: 99.99,
+			},
 		},
 	}
 
@@ -1348,7 +1444,7 @@ func TestProgressOf(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, progressOf(tt.checked, tt.skipped, tt.sampleSize, &tt.stats))
+			assert.Equal(t, tt.want, progressOf(tt.checked, tt.skipped, tt.sampleSize, tt.over, &tt.stats))
 		})
 	}
 }

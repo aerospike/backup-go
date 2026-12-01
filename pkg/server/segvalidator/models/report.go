@@ -151,8 +151,11 @@ func (r *ValidationReport) Failed() bool {
 // manifest lists the segments a partition wrote and how big they are, so it is
 // the only thing that can tell whether a segment is missing rather than merely
 // unreadable. Every run lists and reads every manifest a restore reads, a
-// sampled run to count their records, so the report of the manifests covers
-// the whole backup whatever part of its segments was checked.
+// sampled run to count their records, so Total, Checked, Superseded and the
+// issues of the manifests themselves cover the whole backup whatever part of
+// its segments was checked. CheckedSegments, MissingSegments, Unrecorded and
+// UnrecordedRecords, and the issues of the segments, cover the segments the run
+// checked or skipped, which in a sampled run are the sample.
 type ManifestReport struct {
 	// Total is the number of manifests listed.
 	Total int64
@@ -240,7 +243,8 @@ type CommitReport struct {
 //
 // A run does two things at the same time: it checks segments, and it counts
 // the segments the backup holds by listing its data directories. Both have a
-// percentage, and Pct, the smaller of them, is the progress of the run.
+// percentage, and Pct, the smaller of them, is the progress of the run, which
+// reaches 100 only once the run is over.
 type ValidationProgress struct {
 	// CheckedSegments is the number of segments checked so far.
 	CheckedSegments int64
@@ -277,6 +281,7 @@ type ValidationProgress struct {
 	// the report then gives TotalSegments as UnknownTotalSegments.
 	CountDone bool
 	// Pct is the progress of the run, from 0 to 100: the smaller of
-	// CheckedPct and CountedPct, since the run is over once both are.
+	// CheckedPct and CountedPct, held below 100 until the run is over, as it
+	// may still read manifests or write issues once both are.
 	Pct float64
 }

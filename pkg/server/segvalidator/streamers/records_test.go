@@ -103,7 +103,7 @@ func TestStreaming_ManifestRecords(t *testing.T) {
 			t.Helper()
 
 			b := newTestBackupTree(t, partitions, segmentsPerPartition, 0, 0)
-			b.changeNode(testNS, testNode, segmentsPerNode)
+			b.changeNode(testNode, segmentsPerNode)
 			withChangeRecords(t, b, testChangeRecords)
 
 			if change != nil {
@@ -270,7 +270,7 @@ func TestStreaming_ManifestRecords(t *testing.T) {
 
 				b := newTestBackupTree(t, 0, 0, 0, 0)
 				for p := range partitions {
-					b.queryPartition(testNS, p, 0)
+					b.queryPartition(p, 0)
 				}
 
 				return b
@@ -334,7 +334,7 @@ func TestStreaming_ChangeManifestsAreHandedOver(t *testing.T) {
 			t.Parallel()
 
 			b := newTestBackupTree(t, 1, 1, 0, 0)
-			b.changeNode(testNS, testNode, segmentsPerNode)
+			b.changeNode(testNode, segmentsPerNode)
 			withChangeRecords(t, b, tt.giveRecords)
 
 			for _, sc := range storesOf(t, b) {
@@ -431,14 +431,14 @@ func TestCountManifestRecords_StorageFailureStopsTheCount(t *testing.T) {
 			t.Parallel()
 
 			b := newTestBackupTree(t, 3, 2, 0, 0)
-			b.changeNode(testNS, testNode, 2)
+			b.changeNode(testNode, 2)
 
 			s := newFaultyStreamer(t, b, tt.fault(b))
 
 			units, _, err := s.restoredUnits(t.Context())
 			require.NoError(t, err)
 
-			err = s.countManifestRecords(t.Context(), units, countedUnits(units))
+			err = s.countManifestRecords(t.Context(), units, countedUnits(units), nil)
 			require.ErrorIs(t, err, errStorage)
 		})
 	}
@@ -472,7 +472,7 @@ func TestCountManifestRecords_Canceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	require.ErrorIs(t, s.countManifestRecords(ctx, units, countedUnits(units)), context.Canceled)
+	require.ErrorIs(t, s.countManifestRecords(ctx, units, countedUnits(units), nil), context.Canceled)
 }
 
 // A unit whose manifests record no segment may hold segments no manifest
@@ -482,7 +482,7 @@ func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 0, 0, 0, 0)
-	b.queryPartition(testNS, 0, 0)
+	b.queryPartition(0, 0)
 
 	tests := []struct {
 		name string
@@ -515,7 +515,7 @@ func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 			units, _, err := s.restoredUnits(t.Context())
 			require.NoError(t, err)
 
-			err = s.countManifestRecords(t.Context(), units, tt.giveCounts(units))
+			err = s.countManifestRecords(t.Context(), units, tt.giveCounts(units), nil)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 
@@ -534,7 +534,7 @@ func TestStreamSample_CountFailureOnAStreamWithoutRecordedSegmentsFailsTheRun(t 
 	t.Parallel()
 
 	b := newTestBackupTree(t, 2, 1, 0, 0)
-	b.changeNode(testNS, testNode, 0)
+	b.changeNode(testNode, 0)
 	b.put(path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), testNode, dataDir, "x.seg"),
 		segmentBody(16))
 

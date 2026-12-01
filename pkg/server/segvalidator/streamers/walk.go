@@ -36,11 +36,12 @@ type walkedSegment struct {
 // belong to. The name of the manifest is the caller's to check.
 //
 // The segments are handed over as the manifest is walked, so a manifest
-// recording a million of them costs one of them in memory. A segment is
-// described by what the manifest said about itself before it, which is all of
-// it for a manifest written the way the server writes one. The segments held
-// back to tell the rounds apart are handed over whatever became of the
-// manifest, as every segment met before a failure is.
+// recording a million of them costs at most maxHeldSegments of them in memory,
+// the ones held back to tell the rounds apart. A segment is described by what
+// the manifest said about itself before it, which is all of it for a manifest
+// written the way the server writes one. The segments held back are handed
+// over whatever became of the manifest, as every segment met before a failure
+// is.
 //
 // It returns what the manifest says about itself, as the whole of it says it,
 // and the number of segments it handed over.

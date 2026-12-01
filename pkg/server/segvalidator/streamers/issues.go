@@ -61,6 +61,15 @@ type ChangeManifest struct {
 // error; nothing is handed to them after that but for what was handed to them
 // at the same time.
 type Handlers struct {
+	// Started is called once the run started, after Stats was cleared of
+	// what the run before it reported and before anything else is handed
+	// over. A run that does not start, such as one started while another
+	// goes on, does not call it.
+	Started func()
+	// Finished is handed what Stats reports of the run once it is over,
+	// before the streamer serves another run, which clears Stats. A run that
+	// did not start does not call it.
+	Finished func(stats *Stats)
 	// Issue is handed every manifest issue the run meets.
 	Issue func(issue *ManifestIssue) error
 	// Commit is handed the commit record of the backup as soon as it is read,
@@ -122,8 +131,17 @@ func (s *Streamer) startRun(ctx context.Context, handlers Handlers,
 	runCtx, cancel := context.WithCancelCause(ctx)
 	s.sink = &runSink{handlers: handlers, cancel: cancel}
 
+	if handlers.Started != nil {
+		handlers.Started()
+	}
+
 	return runCtx, func() {
 		cancel(nil)
+
+		if handlers.Finished != nil {
+			stats := s.stats.snapshot()
+			handlers.Finished(&stats)
+		}
 
 		// Every goroutine of the run is over, so the handlers, and whatever
 		// they hold, are let go of.
@@ -132,14 +150,22 @@ func (s *Streamer) startRun(ctx context.Context, handlers Handlers,
 	}, nil
 }
 
-// runErr is what a run that ended with err returns: the error of the handler
-// that failed, as the run was stopped for it.
-func (s *Streamer) runErr(err error) error {
+// runErr is what a run started with ctx that ended with err returns: the error
+// of the handler that failed, as the run was stopped for it, or the error of
+// ctx once the caller stopped the run. A read the stopping run broke off may
+// fail as the storage failing, which it is not.
+func (s *Streamer) runErr(ctx context.Context, err error) error {
 	s.sink.mu.Lock()
 	defer s.sink.mu.Unlock()
 
 	if s.sink.err != nil {
 		return s.sink.err
+	}
+
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 	}
 
 	return err

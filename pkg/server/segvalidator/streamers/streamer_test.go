@@ -71,14 +71,14 @@ func (f *faultyStore) listLevel(ctx context.Context, dir string, fn func(levelEn
 	return f.store.listLevel(ctx, dir, fn)
 }
 
-func (f *faultyStore) listFiles(ctx context.Context, dir string, fn func(file) error) error {
+func (f *faultyStore) listFiles(ctx context.Context, dir string, sorted bool, fn func(file) error) error {
 	if f.failFiles != nil {
 		if err := f.failFiles(dir); err != nil {
 			return err
 		}
 	}
 
-	return f.store.listFiles(ctx, dir, fn)
+	return f.store.listFiles(ctx, dir, sorted, fn)
 }
 
 func (f *faultyStore) listPaths(ctx context.Context, dir string, fn func(string) error) error {
@@ -517,7 +517,6 @@ func TestStreamAll_ManifestThatCannotBeReadAgain(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			assert.Zero(t, s.Stats().Unrecorded, "stats unrecorded")
 		})
 	}
 }
@@ -607,10 +606,10 @@ func TestStreamSample_StrayFilesOfAStreamWithoutManifests(t *testing.T) {
 	}
 }
 
-// A listing is what bounds the sample drawn from a directory of any size: past
-// the scan limit a sample is drawn from what was scanned. The count of the
-// records lists every manifest all the same.
-func TestStreamSample_ScanLimitBoundsTheListing(t *testing.T) {
+// The scan limit bounds only the listings of the data directories a stream
+// without recorded segments is sampled from: the sample is drawn from every
+// manifest, which the count of the records reads whole.
+func TestStreamSample_ScanLimitDoesNotBoundTheManifests(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 4, 4, 0, 0)
@@ -625,17 +624,14 @@ func TestStreamSample_ScanLimitBoundsTheListing(t *testing.T) {
 				return s.StreamSample(t.Context(), 4, out, Handlers{})
 			})
 
-			require.NotEmpty(t, segments, "StreamSample() want a sample of what it scanned")
+			assert.Len(t, segments, 4, "StreamSample() want the whole sample")
 
-			// One manifest per listing was scanned, so the sample comes out
-			// of one manifest of the one unit.
-			manifests := make(map[string]bool)
 			for _, seg := range segments {
-				manifests[seg.Manifest] = true
+				assert.NotEmpty(t, seg.Manifest, "segment %q names no manifest", seg.Path)
 			}
 
-			assert.Len(t, manifests, 1, "manifests sampled from, want the one the scan limit allowed")
 			assert.EqualValues(t, 4, s.Stats().ManifestsRead, "manifests the count of the records read")
+			assert.EqualValues(t, 4, tc.store.opened.Load(), "downloaded files, want every manifest once")
 		})
 	}
 }
@@ -696,44 +692,54 @@ func TestStreamAll_StreamDirectoryHoldingMoreThanItsNodes(t *testing.T) {
 	}
 }
 
-// A manifest naming a segment outside the storage is unusable, whichever way
-// the backup is walked.
-func TestStreaming_ManifestNamingASegmentOutsideTheStorage(t *testing.T) {
+// A manifest naming a segment outside the backup, whether outside the storage
+// or in another backup the storage holds, is reported as unusable, and the
+// segment is never named.
+func TestStreaming_ManifestNamingASegmentOutsideTheBackup(t *testing.T) {
 	t.Parallel()
 
-	b := newTestBackupTree(t, 1, 2, 0, 0)
-	b.put(b.manifestPath(0), testManifest(testNS, 0, []testSegment{
-		{name: "../../elsewhere/evil.seg", size: 64},
-	}))
+	const evilName = "evil.seg"
 
-	for _, name := range []string{"all", "sample"} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	otherBackup := path.Join(testBackupID+"0", namespacesDir, testNS, string(QueryStream), dataDir, "p0", evilName)
 
-			root := t.TempDir()
-			writeBackup(t, root, b)
-			s := newTestStreamer(t, &localStore{root: root})
+	tests := []struct {
+		name     string
+		recorded string
+	}{
+		{name: "outside the storage", recorded: "../../elsewhere/" + evilName},
+		{name: "in another backup", recorded: otherBackup},
+	}
 
-			segments := collect(t, func(out chan<- Segment) error {
-				if name == "all" {
-					return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
+	for _, tt := range tests {
+		b := newTestBackupTree(t, 1, 2, 0, 0)
+		b.put(otherBackup, segmentBody(64))
+		b.put(b.manifestPath(0), testManifest(0, []testSegment{
+			{name: tt.recorded, size: 64},
+		}))
+
+		for run, stream := range streamRuns(t.Context(), 4) {
+			t.Run(tt.name+"/"+run, func(t *testing.T) {
+				t.Parallel()
+
+				root := t.TempDir()
+				writeBackup(t, root, b)
+				s := newTestStreamer(t, &localStore{root: root})
+
+				segments := collect(t, func(out chan<- Segment) error { return stream(s, out) })
+
+				for _, seg := range segments {
+					assert.NotContains(t, seg.Path, evilName, "want a segment outside the backup to be refused")
 				}
 
-				return s.StreamSample(t.Context(), 4, out, Handlers{Issue: issuesOf(s).handle})
+				stats := s.Stats()
+				issues := issuesOf(s).all()
+
+				require.Equal(t, int64(1), stats.ManifestIssues, "stats = %+v, want the manifest reported as unusable", stats)
+				require.Len(t, issues, 1, "stats = %+v, want the manifest reported as unusable", stats)
+
+				assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 			})
-
-			for _, seg := range segments {
-				assert.NotContains(t, seg.Path, "elsewhere", "want a segment outside the storage to be refused")
-			}
-
-			stats := s.Stats()
-			issues := issuesOf(s).all()
-
-			require.Equal(t, int64(1), stats.ManifestIssues, "stats = %+v, want the manifest reported as unusable", stats)
-			require.Len(t, issues, 1, "stats = %+v, want the manifest reported as unusable", stats)
-
-			assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
-		})
+		}
 	}
 }
 
@@ -763,6 +769,42 @@ func TestStreamAll_SecondListingOfADirectoryFails(t *testing.T) {
 
 	err := drain(func(out chan<- Segment) error { return s.StreamAll(t.Context(), out, Handlers{}) })
 	require.ErrorIs(t, err, errStorage, "want the storage failure")
+}
+
+// A run the caller stops fails with the error of its context, not with the
+// storage failure a read the stop broke off reports.
+//
+// The sampled run reaches the error of its context by another way as well; the
+// full one is what pins the run returning it.
+func TestStreaming_StoppedRunIsNoStorageFailure(t *testing.T) {
+	t.Parallel()
+
+	for name := range streamRuns(t.Context(), 4) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			s := newFaultyStreamer(t, newTestBackupTree(t, 1, 2, 0, 0), func(st *faultyStore) {
+				st.failOpen = func(storagePath string) error {
+					if !strings.Contains(storagePath, "/"+manifestDir+"/") {
+						return nil
+					}
+
+					cancel()
+
+					return fmt.Errorf("%w: connection reset", errclass.ErrStorage)
+				}
+			})
+
+			stream := streamRuns(ctx, 4)[name]
+			err := drain(func(out chan<- Segment) error { return stream(s, out) })
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.NotErrorIs(t, err, errclass.ErrStorage)
+		})
+	}
 }
 
 // A canceled run stops where it is instead of blocking on a consumer that
@@ -806,18 +848,21 @@ func TestStreaming_SendingIntoACanceledRun(t *testing.T) {
 
 // A manifest that recorded a segment and then something unusable is reported,
 // and reading it again to reconcile the directory it recorded runs into the
-// same thing. Nothing can then be said about that directory, so nothing is.
+// same thing at the same place. What it recorded before is recorded, and the
+// rest of the directory is what no manifest names, as it is for a manifest
+// that breaks before its first segment.
 func TestStreamAll_ManifestThatBreaksHalfway(t *testing.T) {
 	t.Parallel()
 
 	root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream))
 	good := path.Join(root, dataDir, "p0", "7-0000000000-000000.seg")
+	extra := path.Join(root, dataDir, "p0", "extra.seg")
 
 	b := newTestBackup(testBackupID)
 	b.put(good, segmentBody(64))
-	b.put(path.Join(root, dataDir, "p0", "extra.seg"), segmentBody(32))
+	b.put(extra, segmentBody(32))
 	b.put(path.Join(root, manifestDir, fmt.Sprintf(testManifestName, 0, 0)),
-		testManifest(testNS, 0, []testSegment{
+		testManifest(0, []testSegment{
 			{name: good, size: 64},
 			{name: "../../elsewhere/evil.seg", size: 64},
 		}))
@@ -828,11 +873,18 @@ func TestStreamAll_ManifestThatBreaksHalfway(t *testing.T) {
 
 	segments := collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out, Handlers{}) })
 
+	var recorded, unrecorded []string
+
 	for _, seg := range segments {
-		assert.False(t, seg.Unrecorded, "segment %q was called unrecorded, want a directory whose manifest "+
-			"cannot be read whole to be left alone", seg.Path)
+		if seg.Unrecorded {
+			unrecorded = append(unrecorded, seg.Path)
+		} else {
+			recorded = append(recorded, seg.Path)
+		}
 	}
 
+	assert.Equal(t, []string{good}, recorded, "segments the manifest recorded")
+	assert.Equal(t, []string{extra}, unrecorded, "segments no manifest names")
 	assert.Equal(t, int64(1), s.Stats().ManifestIssues, "stats = %+v, want the manifest reported as unusable",
 		s.Stats())
 }

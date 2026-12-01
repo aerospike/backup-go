@@ -153,7 +153,7 @@ func changeNodeWithHistory(b *testBackup) (newest, old []string) {
 
 		b.put(segPath, body)
 		b.put(path.Join(root, manifestDir, fmt.Sprintf(testChangeManifestName, m.regime, m.timestamp, i)),
-			testManifest(testNS, -1, []testSegment{{name: segPath, size: int64(len(body))}}))
+			testManifest(-1, []testSegment{{name: segPath, size: int64(len(body))}}))
 
 		if m.newest {
 			newest = append(newest, segPath)
@@ -236,7 +236,7 @@ func TestStreaming_ChangeManifestTheServerSkipsIsReported(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 1, 1, 1, 1)
-	b.put(testChangeManifestDir+"broken.json", testManifest(testNS, -1, nil))
+	b.put(testChangeManifestDir+"broken.json", testManifest(-1, nil))
 
 	for name, run := range streamRuns(t.Context(), 10) {
 		t.Run(name, func(t *testing.T) {
@@ -264,7 +264,7 @@ func TestStreaming_TooManyChangeStreamNodes(t *testing.T) {
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes + 1 {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	root := t.TempDir()
@@ -295,11 +295,11 @@ func TestStreamAll_NodeWithoutAReadableManifestIsNotCounted(t *testing.T) {
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	strayNode := path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), "BB951D8A16DFFFF")
-	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(testNS, -1, nil))
+	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(-1, nil))
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
@@ -314,14 +314,13 @@ func TestStreamAll_NodeWithoutAReadableManifestIsNotCounted(t *testing.T) {
 	assert.Equal(t, path.Join(strayNode, manifestDir, "broken.json"), issues[0].Path)
 }
 
-// A sample bounds the listing of a change stream it draws from like any other,
-// and picks the newest of the manifests it looked at. The count of the records
-// lists the node in full, and reads the newest manifest of it alone.
-func TestStreamSample_ChangeManifestListingIsBounded(t *testing.T) {
+// The scan limit does not bound the listing of a change stream: the node is
+// listed in full, and the sample is drawn from its newest manifest alone.
+func TestStreamSample_ChangeManifestListingIsNotBounded(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackup(testBackupID)
-	changeNodeWithHistory(b)
+	newest, _ := changeNodeWithHistory(b)
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
@@ -329,7 +328,7 @@ func TestStreamSample_ChangeManifestListingIsBounded(t *testing.T) {
 
 	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out, Handlers{}) })
 
-	assert.Len(t, segments, 1)
+	assert.Equal(t, newest, paths(segments))
 
 	stats := s.Stats()
 	assert.EqualValues(t, 3, stats.ManifestsFound)

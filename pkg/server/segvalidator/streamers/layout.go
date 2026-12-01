@@ -244,7 +244,9 @@ type manifestSegment struct {
 // it is filled in in place rather than returned: a manifest states what it is
 // before stating what it holds.
 func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment) error) error {
-	dec := json.NewDecoder(io.LimitReader(r, manifestname.MaxSize))
+	limited := &valueLimitReader{r: io.LimitReader(r, manifestname.MaxSize)}
+	dec := json.NewDecoder(limited)
+	limited.dec = dec
 
 	// A number skipped over is kept as it is written, so one no float holds
 	// does not make a manifest unusable.
@@ -288,6 +290,56 @@ func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment
 	// that simply recorded fewer segments, which is the one thing a validator
 	// must not conclude on its own.
 	return expectDelim(dec, '}')
+}
+
+// maxManifestValue bounds the bytes a single value of a manifest may take: a
+// segment entry, a field of the header or a string, which the server writes in
+// a few hundred bytes. A value is refused once reading it took more, so what a
+// value costs in memory stays within it and one read of maxManifestRead bytes.
+// The segments a manifest records are walked one at a time, so the manifest as
+// a whole is not held to it.
+const maxManifestValue = 1 << 20
+
+// maxManifestRead is the most bytes a manifest is read by at a time.
+const maxManifestRead = 64 << 10
+
+// errValueTooLarge is the error of a manifest holding a value larger than
+// maxManifestValue.
+var errValueTooLarge = fmt.Errorf("%w: it holds a value larger than %d bytes",
+	ErrManifestUnusable, maxManifestValue)
+
+// valueLimitReader feeds a manifest to dec and refuses to feed it more once the
+// value dec is reading takes more than maxManifestValue bytes. A decoder holds
+// the whole of the value it reads in memory, so without it a manifest that is
+// one huge string would cost as much memory as the size of the manifest.
+type valueLimitReader struct {
+	r   io.Reader
+	dec *json.Decoder
+	// read is the number of bytes handed to dec.
+	read int64
+	// err is errValueTooLarge once a value was refused. It is returned by
+	// every read from then on, as a decoder may read again past an error.
+	err error
+}
+
+func (l *valueLimitReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+
+	// dec asks for more only while it has not found the end of the value it
+	// reads, so what it was handed beyond the start of that value is the
+	// part of it read so far.
+	if l.read-l.dec.InputOffset() > maxManifestValue {
+		l.err = errValueTooLarge
+
+		return 0, l.err
+	}
+
+	n, err := l.r.Read(p[:min(len(p), maxManifestRead)])
+	l.read += int64(n)
+
+	return n, err
 }
 
 // decodeSegments walks the segment array of a manifest.
@@ -340,6 +392,10 @@ func readErr(err error) error {
 
 	if errors.Is(err, errclass.ErrStorage) {
 		return fmt.Errorf("failed to read manifest: %w", err)
+	}
+
+	if errors.Is(err, errValueTooLarge) {
+		return err
 	}
 
 	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
@@ -490,11 +546,15 @@ func (m manifestSegment) check() error {
 //
 // A manifest names a segment by its path from the path the backup was written
 // under, prefix, the backup id included: the server leaves its own path out of
-// what it records. A name without a slash is taken to be a file name in the
-// data directory of the partition the manifest belongs to, so that a manifest
+// what it records. Such a path has to start with backupID, so a manifest
+// cannot point at a segment of another backup or at any other object of the
+// storage. A name without a slash is taken to be a file name in the data
+// directory of the partition the manifest belongs to, so that a manifest
 // written the short way is still usable.
-func (m manifestSegment) resolve(prefix, data, partition string) (string, error) {
-	name := strings.TrimSpace(m.SegmentName)
+func (m manifestSegment) resolve(prefix, backupID, data, partition string) (string, error) {
+	// The name is taken as it is recorded, as a restore takes it: one with
+	// spaces around it is not the same object as one without.
+	name := m.SegmentName
 
 	// named is the part of the path the manifest says, which is what is held
 	// to the names a storage holds; the rest is the layout of the backup.
@@ -509,6 +569,11 @@ func (m manifestSegment) resolve(prefix, data, partition string) (string, error)
 		named = path.Clean(name)
 		if path.IsAbs(named) || leavesRoot(named) {
 			return "", fmt.Errorf("%w: segment %q points outside the storage", ErrManifestUnusable, name)
+		}
+
+		if !strings.HasPrefix(named, backupID+"/") {
+			return "", fmt.Errorf("%w: segment %q points outside backup %q",
+				ErrManifestUnusable, name, backupID)
 		}
 
 		resolved = path.Join(prefix, named)

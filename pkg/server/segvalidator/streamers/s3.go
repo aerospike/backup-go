@@ -159,15 +159,16 @@ func (s *s3Store) limited(limit *limiter) store {
 // listPaths pages through everything below dir. A listing describes every
 // object with its size anyway, so it is listFiles.
 func (s *s3Store) listPaths(ctx context.Context, dir string, fn func(string) error) error {
-	return s.listFiles(ctx, dir, func(f file) error {
+	return s.listFiles(ctx, dir, false, func(f file) error {
 		return fn(f.Path)
 	})
 }
 
-// listFiles pages through everything below dir. Pages are handed over as they
-// arrive, so a caller that has seen enough stops the listing instead of paying
-// for the rest of it.
-func (s *s3Store) listFiles(ctx context.Context, dir string, fn func(file) error) error {
+// listFiles pages through everything below dir, which a bucket lists in the
+// lexical order of the keys, sorted or not. Pages are handed over
+// as they arrive, so a caller that has seen enough stops the listing instead
+// of paying for the rest of it.
+func (s *s3Store) listFiles(ctx context.Context, dir string, _ bool, fn func(file) error) error {
 	prefix := dir + "/"
 
 	pager := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
@@ -235,16 +236,46 @@ func (s *s3Store) open(ctx context.Context, key string) (io.ReadCloser, error) {
 		return newStorageBody(out.Body, key, size), nil
 	}
 
-	object := &s3Object{store: s, key: key, etag: out.ETag, size: size, first: out.Body}
+	// The retries stop as soon as the download is refused to be resumed,
+	// which no retry changes, by canceling what they wait on.
+	retryCtx, stop := context.WithCancel(ctx)
 
-	body, err := common.NewRetryableReader(ctx, object, s.retry, s.logger)
+	object := &s3Object{store: s, key: key, etag: out.ETag, size: size, first: out.Body, stop: stop}
+
+	body, err := common.NewRetryableReader(retryCtx, object, s.retry, s.logger)
 	if err != nil {
+		stop()
+
 		_ = out.Body.Close()
 
 		return nil, fmt.Errorf("%w: open %s: %w", errclass.ErrStorage, key, err)
 	}
 
-	return newStorageBody(body, key, size), nil
+	return newStorageBody(&s3Body{ReadCloser: body, object: object}, key, size), nil
+}
+
+// s3Body is a retried download of an s3Object. A read failing once the object
+// refused to be resumed fails with that refusal, which is why the retries
+// stopped, rather than with what stopping them left behind.
+type s3Body struct {
+	io.ReadCloser
+
+	object *s3Object
+}
+
+func (b *s3Body) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.object.refused != nil {
+		err = b.object.refused
+	}
+
+	return n, err
+}
+
+func (b *s3Body) Close() error {
+	b.object.stop()
+
+	return b.ReadCloser.Close()
 }
 
 // s3Object is one object being downloaded, what a retried download resumes
@@ -260,6 +291,11 @@ type s3Object struct {
 	// first is the body of the first download, handed over by the first
 	// OpenRange.
 	first io.ReadCloser
+	// stop ends the retries of the download, and refused is why: the
+	// storage refused to resume it in a way no retry changes. Both are used
+	// by the reader of the download alone.
+	stop    context.CancelFunc
+	refused error
 }
 
 // OpenRange downloads the object from offset to its end.
@@ -277,20 +313,35 @@ func (o *s3Object) OpenRange(ctx context.Context, offset, _ int64) (io.ReadClose
 		Range:   aws.String(fmt.Sprintf("bytes=%d-", offset)),
 		IfMatch: o.etag,
 	})
-	if err != nil {
+	switch {
+	// The object changed since the download started, which no retry changes.
+	case isPreconditionFailed(err):
+		return nil, o.refuse(fmt.Errorf("%w: get object %s from %d: the object changed: %w",
+			errclass.ErrStorage, o.key, offset, err))
+	case err != nil:
 		return nil, fmt.Errorf("%w: get object %s from %d: %w", errclass.ErrStorage, o.key, offset, err)
 	}
 
 	// A storage that served anything but the rest of the object, such as the
-	// whole of it for a range it ignored, would splice it into the download.
+	// whole of it for a range it ignored, would splice it into the download,
+	// and serves it the same way however often it is asked.
 	if !o.servesFrom(out, offset) {
 		_ = out.Body.Close()
 
-		return nil, fmt.Errorf("%w: get object %s from %d: the storage served another range",
-			errclass.ErrStorage, o.key, offset)
+		return nil, o.refuse(fmt.Errorf("%w: get object %s from %d: the storage served another range",
+			errclass.ErrStorage, o.key, offset))
 	}
 
 	return out.Body, nil
+}
+
+// refuse records that the download cannot be resumed for err, and stops its
+// retries.
+func (o *s3Object) refuse(err error) error {
+	o.refused = err
+	o.stop()
+
+	return err
 }
 
 // servesFrom reports whether a download is the rest of the object from offset,
@@ -311,6 +362,22 @@ func (o *s3Object) GetSize() int64 {
 // GetInfo describes the object in the logs of its retries.
 func (o *s3Object) GetInfo() string {
 	return o.store.bucket + ":" + o.key
+}
+
+// isPreconditionFailed reports whether err is the storage refusing a request
+// whose condition, the version of the object, no longer holds.
+func isPreconditionFailed(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	switch apiErr.ErrorCode() {
+	case "PreconditionFailed", "412":
+		return true
+	default:
+		return false
+	}
 }
 
 // isNotFound reports whether an S3 error means the object is not there, as

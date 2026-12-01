@@ -52,9 +52,10 @@ const (
 	// defaultConcurrency is tuned for listings and downloads waiting on a
 	// network rather than on a CPU.
 	defaultConcurrency = 16
-	// defaultScanLimit bounds the files one listing looks at while sampling. A
-	// sample is drawn from the files scanned, so this is what keeps sampling a
-	// bounded amount of work on a directory of any size.
+	// defaultScanLimit bounds the files one listing of a data directory looks
+	// at while sampling a stream whose manifests record no segment. A sample is
+	// drawn from the files scanned, so this is what keeps sampling a bounded
+	// amount of work on a directory of any size.
 	defaultScanLimit = 100_000
 	// maxLooseSegments is the number of segments a data directory may hold
 	// outside of its partitions before it is walked as one directory instead.
@@ -159,14 +160,16 @@ type Stats struct {
 	// ManifestsRead is the number of manifests the run read whole.
 	ManifestsRead int64
 	// ManifestIssues is the number of manifest issues the run met, each of
-	// which was handed to Handlers.Issue. Most are about one manifest, some
-	// about a stream as a whole, such as a namespace without query stream
-	// manifests or a change stream of more nodes than the server restores.
+	// which was handed to Handlers.Issue when one is set and no handler
+	// failed before it. Most are about one manifest, some about a stream as a
+	// whole, such as a namespace without query stream manifests or a change
+	// stream of more nodes than the server restores.
 	ManifestIssues int64
 	// Segments is the number of segments the run named to its caller.
 	Segments int64
 	// Named tells that the run named every segment it is going to name, so
-	// Segments is final. A run that failed never sets it.
+	// Segments is final. A run that failed before it named them all never
+	// sets it; one that failed after it did keeps it set.
 	Named bool
 	// SegmentsCounted is the number of segments the data directories of the
 	// streams a restore reads hold, counted so far. Every run counts them
@@ -189,8 +192,6 @@ type Stats struct {
 	// what the backup holds. It does not fail the run: the segments the run
 	// named are named and checked all the same.
 	CountErr error
-	// Unrecorded is the number of them that no manifest names.
-	Unrecorded int64
 	// ManifestsSuperseded is the number of change stream manifests the run
 	// listed and did not read, because a newer manifest of the same node
 	// replaced them and a restore reads that one alone.
@@ -252,7 +253,8 @@ type Options struct {
 	// The requests a run sends to the storage share it, whatever part of the
 	// run sends them.
 	concurrency int
-	// scanLimit bounds the files one listing looks at while sampling.
+	// scanLimit bounds the files one listing of a data directory looks at
+	// while sampling a stream whose manifests record no segment.
 	scanLimit int
 	// seed is what the sampling draws its randomness from.
 	seed uint64
@@ -297,10 +299,13 @@ func WithConcurrency(n int) Option {
 	}
 }
 
-// WithScanLimit sets how many files a single listing the sample is drawn from
-// looks at. A sample is drawn from the files scanned, so a higher limit spreads
-// it wider and costs more listing requests. It does not bound the listing that
-// counts the records of every manifest. Values below one are ignored.
+// WithScanLimit sets how many files a single listing of a data directory looks
+// at when a sampled run samples a stream whose manifests record no segment
+// from its data. Such a sample is drawn from the files scanned, so a higher
+// limit spreads it wider and costs more listing requests. It bounds nothing
+// else: the sample of a stream whose manifests record segments is drawn from
+// every manifest, and the count of the segments lists every data directory in
+// full. Values below one are ignored.
 func WithScanLimit(n int) Option {
 	return func(s *Streamer) {
 		if n > 0 {
@@ -438,7 +443,7 @@ func (s *Streamer) OpenSegment(ctx context.Context, seg *Segment) (io.ReadCloser
 // A streamer serves one run at a time; a run started while another goes on
 // fails with ErrRunning and closes out.
 func (s *Streamer) StreamAll(ctx context.Context, out chan<- Segment, handlers Handlers) error {
-	ctx, end, err := s.startRun(ctx, handlers)
+	runCtx, end, err := s.startRun(ctx, handlers)
 	if err != nil {
 		close(out)
 
@@ -446,7 +451,7 @@ func (s *Streamer) StreamAll(ctx context.Context, out chan<- Segment, handlers H
 	}
 	defer end()
 
-	return s.runErr(s.streamAll(ctx, out))
+	return s.runErr(ctx, s.streamAll(runCtx, out))
 }
 
 // streamAll is StreamAll once the run is started.
@@ -595,7 +600,7 @@ func (s *Streamer) streamManifests(ctx context.Context, u *unit, rec *recorded, 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.options.concurrency)
 
-	listErr := s.listManifests(ctx, u, 0, true, func(f file) error {
+	listErr := s.listManifests(ctx, u, func(f file) error {
 		if u.stream == QueryStream {
 			s.countQueryManifest(u, f)
 		}
@@ -661,7 +666,7 @@ func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *rec
 
 		// What the manifests recorded of a directory is what the storage is
 		// held against once they have all been read.
-		rec.add(path.Dir(seg.Path), m.Path)
+		rec.add(path.Dir(seg.Path), m.Path, seg.Path)
 
 		if u.stream == QueryStream {
 			s.stats.addQueryRecords(round, recorded.RecordCount)
@@ -671,6 +676,10 @@ func (s *Streamer) streamManifest(ctx context.Context, u *unit, m file, rec *rec
 
 		return send(ctx, out, seg)
 	})
+	if isManifestIssue(ctx, err) {
+		rec.broke(m.Path)
+	}
+
 	if err != nil {
 		return sent, err
 	}
@@ -740,7 +749,7 @@ func (s *Streamer) streamLoose(ctx context.Context, u *unit, out chan<- Segment)
 func (s *Streamer) streamPartition(ctx context.Context, u *unit, partition string, out chan<- Segment) error {
 	dir := u.partition(partition)
 
-	err := s.store.listFiles(ctx, dir, func(f file) error {
+	err := s.store.listFiles(ctx, dir, false, func(f file) error {
 		if !isSegment(f.Path) {
 			return nil
 		}
@@ -777,6 +786,9 @@ type unit struct {
 	// prefix is the path the backup was written under, which the segment
 	// paths a manifest records start from.
 	prefix string
+	// backupID names the directory of the backup, which every segment path a
+	// manifest records starts with.
+	backupID string
 	// partitions are the directories the segments are grouped in, or a single
 	// empty name for a stream whose segments are walked as one directory.
 	partitions []string
@@ -842,7 +854,7 @@ func (u *unit) checkManifestName(m file) error {
 // manifest promised of it, which is what a validator compares the storage
 // against, and it is a segment whether or not the storage still holds it.
 func (u *unit) segmentOfRecord(m file, header manifestHeader, recorded manifestSegment) (Segment, error) {
-	segmentPath, err := recorded.resolve(u.prefix, u.data(), header.Partition)
+	segmentPath, err := recorded.resolve(u.prefix, u.backupID, u.data(), header.Partition)
 	if err != nil {
 		return Segment{}, err
 	}
@@ -1004,7 +1016,7 @@ func isUnit(children []string) bool {
 // writes them, or sitting in the data directory itself, as a change stream
 // does.
 func (s *Streamer) newUnit(ctx context.Context, namespace string, stream Stream, root string) (unit, error) {
-	u := unit{namespace: namespace, stream: stream, root: root, prefix: s.prefix}
+	u := unit{namespace: namespace, stream: stream, root: root, prefix: s.prefix, backupID: s.backupID}
 	flat := false
 
 	err := s.store.listLevel(ctx, u.data(), func(entry levelEntry) error {
@@ -1071,7 +1083,6 @@ type stats struct {
 	manifestsRead  atomic.Int64
 	manifestIssues atomic.Int64
 	segments       atomic.Int64
-	unrecorded     atomic.Int64
 	superseded     atomic.Int64
 
 	// baseRecords, incrRecords, unclassifiedRecords and changeRecords are what
@@ -1114,7 +1125,7 @@ func (s *stats) reset() {
 
 	for _, n := range []*atomic.Int64{
 		&s.namespaces, &s.manifestsFound, &s.manifestsRead, &s.manifestIssues, &s.segments,
-		&s.unrecorded, &s.superseded, &s.segmentsCounted, &s.dirsToCount, &s.dirsCounted,
+		&s.superseded, &s.segmentsCounted, &s.dirsToCount, &s.dirsCounted,
 		&s.baseRecords, &s.incrRecords, &s.unclassifiedRecords, &s.changeRecords,
 	} {
 		n.Store(0)
@@ -1293,7 +1304,6 @@ func (s *stats) snapshot() Stats {
 		ManifestsRead:  s.manifestsRead.Load(),
 		ManifestIssues: s.manifestIssues.Load(),
 		Segments:       s.segments.Load(),
-		Unrecorded:     s.unrecorded.Load(),
 
 		Named:              named,
 		SegmentsCounted:    counted,

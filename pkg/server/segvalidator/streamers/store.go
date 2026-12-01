@@ -76,8 +76,12 @@ type store interface {
 
 	// listFiles calls fn for every file below dir, recursively, and stops
 	// without failing when fn returns errStopListing. A directory that does
-	// not exist yields nothing.
-	listFiles(ctx context.Context, dir string, fn func(file) error) error
+	// not exist yields nothing. The files come in the lexical order of their
+	// paths when sorted is set, which keeps a seeded sample drawn from a
+	// directory repeatable, and in no particular order otherwise, which a
+	// local directory hands over a batch of entries at a time rather than
+	// reading it whole to sort it.
+	listFiles(ctx context.Context, dir string, sorted bool, fn func(file) error) error
 
 	// listPaths calls fn with the path of every file below dir, recursively,
 	// in no particular order, and stops like listFiles does. It is listFiles

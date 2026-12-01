@@ -298,7 +298,6 @@ func TestStreamAll_CountGivenUpIsListedAgain(t *testing.T) {
 	stats := s.Stats()
 
 	require.ErrorIs(t, stats.CountErr, errStorage, msgCountErr)
-	assert.EqualValues(t, 1, stats.Unrecorded, "unrecorded segments")
 
 	var unrecorded []string
 
@@ -795,7 +794,7 @@ func TestLimitedStores_TakeASlot(t *testing.T) {
 			return st.listLevel(ctx, dir, func(levelEntry) error { return nil })
 		}},
 		{name: "listFiles", call: func(ctx context.Context, st store) error {
-			return st.listFiles(ctx, dir, func(file) error { return nil })
+			return st.listFiles(ctx, dir, true, func(file) error { return nil })
 		}},
 		{name: "listPaths", call: func(ctx context.Context, st store) error {
 			return st.listPaths(ctx, dir, func(string) error { return nil })
@@ -925,7 +924,7 @@ func TestUnitCount_AddAfterLettingGo(t *testing.T) {
 			tt.letGo(uc)
 
 			require.NotPanics(t, func() {
-				uc.add(2, map[string]int{partP0: 2})
+				uc.add(2, map[string]dirSegments{partP0: {count: 2}})
 			})
 
 			assert.EqualValues(t, 2, uc.progress().segments, msgSegmentsCounted)
@@ -1130,7 +1129,7 @@ func TestStats_ResetClearsEveryField(t *testing.T) {
 
 	for _, n := range []*atomic.Int64{
 		&st.namespaces, &st.manifestsFound, &st.manifestsRead, &st.manifestIssues, &st.segments,
-		&st.unrecorded, &st.superseded, &st.segmentsCounted, &st.dirsToCount, &st.dirsCounted,
+		&st.superseded, &st.segmentsCounted, &st.dirsToCount, &st.dirsCounted,
 		&st.baseRecords, &st.incrRecords, &st.unclassifiedRecords, &st.changeRecords,
 	} {
 		n.Store(1)
@@ -1170,7 +1169,7 @@ func TestLocalStore_MissingDirectoryDoesNotEndTheWalk(t *testing.T) {
 
 	// The walk is sorted, so b goes missing after it was read and before it
 	// is walked.
-	err := (&localStore{root: root}).listFiles(t.Context(), walked, func(f file) error {
+	err := (&localStore{root: root}).listFiles(t.Context(), walked, true, func(f file) error {
 		if len(seen) == 0 {
 			require.NoError(t, os.RemoveAll(filepath.Join(root, walked, "b")))
 		}
@@ -1202,5 +1201,6 @@ func TestSegmentsByDir_KeepsNothingOutsideThePartition(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 3, segments, msgSegmentsCounted)
-	assert.Equal(t, map[string]int{u.partition(partP0): 2}, dirs, "directories kept")
+	require.Len(t, dirs, 1, "directories kept")
+	assert.Equal(t, 2, dirs[u.partition(partP0)].count, "segments of the partition")
 }

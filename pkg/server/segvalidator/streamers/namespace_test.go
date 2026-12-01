@@ -57,7 +57,7 @@ func TestStreaming_PartitionWithTooManyManifests(t *testing.T) {
 
 		root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), manifestDir)
 		for i := range tt.giveExtra {
-			b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(testNS, 0, nil))
+			b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(0, nil))
 		}
 
 		dir := t.TempDir()

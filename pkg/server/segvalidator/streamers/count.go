@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"path"
 	"slices"
 	"strings"
@@ -51,8 +52,11 @@ import (
 //     they are named, so it never waits for a unit counted last. That is one
 //     number per directory, not per segment, let go of once the unit is named.
 
-// ErrNotCounted is the count error of a run that ended before it counted
-// anything, which leaves the size of the backup unknown rather than zero.
+// ErrNotCounted is the count error of a run that did not count the segments
+// and has no failure to tell why: a sample of no segment, or a run of a
+// streamer that does not count. A run that failed before it counted reports
+// that failure instead. Either way the size of the backup is unknown rather
+// than zero.
 var ErrNotCounted = errors.New("the segments of the backup were not counted")
 
 // unitCount is what the count found in the data directories of one unit.
@@ -73,9 +77,9 @@ type unitCount struct {
 	// and loose the number of the segments the unit holds outside of them.
 	segments int64
 	loose    int64
-	// dirs is the number of segments of every directory below the unit,
-	// keyed by the directory holding them, while they are kept.
-	dirs map[string]int
+	// dirs is what every directory below the unit holds, keyed by the
+	// directory, while they are kept.
+	dirs map[string]dirSegments
 	// closed tells that done is closed, and gaveUp that the count did not get
 	// through the unit.
 	closed bool
@@ -98,7 +102,7 @@ func newUnitCounts(units []unit, keep bool) []*unitCount {
 		}
 
 		if keep {
-			uc.dirs = make(map[string]int)
+			uc.dirs = make(map[string]dirSegments)
 		}
 
 		// A unit without a directory to list is counted already.
@@ -133,13 +137,13 @@ func (uc *unitCount) finish(gaveUp bool) {
 // add records the segments of one listed directory. The segments of each
 // directory are dropped when the unit keeps none: a sample keeps none at all,
 // and a unit named before its count is over has let go of them already.
-func (uc *unitCount) add(segments int64, byDir map[string]int) {
+func (uc *unitCount) add(segments int64, byDir map[string]dirSegments) {
 	uc.mu.Lock()
 	defer uc.mu.Unlock()
 
 	if uc.dirs != nil {
-		for dir, n := range byDir {
-			uc.dirs[dir] += n
+		for dir, found := range byDir {
+			uc.dirs[dir] = uc.dirs[dir].merge(found)
 		}
 	}
 
@@ -163,7 +167,7 @@ func (uc *unitCount) giveUp() {
 // wait waits for the unit to be counted and returns the segments of each of its
 // directories. ok is false when the count gave up on the unit or kept nothing,
 // which leaves the listing to the caller.
-func (uc *unitCount) wait(ctx context.Context) (byDir map[string]int, ok bool, err error) {
+func (uc *unitCount) wait(ctx context.Context) (byDir map[string]dirSegments, ok bool, err error) {
 	select {
 	case <-uc.done:
 	case <-ctx.Done():
@@ -396,8 +400,8 @@ listing:
 }
 
 // countPartition counts the segments of one partition. Unlike a listing
-// drawing a sample, it is not bounded by the scan limit, because it is the size
-// of the partition that is wanted.
+// drawing a sample from the data, it is not bounded by the scan limit, because
+// it is the size of the partition that is wanted.
 func (s *Streamer) countPartition(ctx context.Context, u *unit, uc *unitCount, partition string) error {
 	segments, byDir, err := s.segmentsByDir(ctx, u, partition, uc.keep)
 	if err != nil {
@@ -412,7 +416,7 @@ func (s *Streamer) countPartition(ctx context.Context, u *unit, uc *unitCount, p
 }
 
 // segmentsByDir lists one partition and returns the number of segments it
-// holds and, when byDir is set, how many of them each directory below it holds.
+// holds and, when byDir is set, which of them each directory below it holds.
 // Only the paths are listed, which a local directory hands over without
 // reading anything about every file.
 //
@@ -421,11 +425,11 @@ func (s *Streamer) countPartition(ctx context.Context, u *unit, uc *unitCount, p
 // as the storage holds it under the partition, but no directory outside of
 // the partition is kept: that would have the run look into another backup.
 func (s *Streamer) segmentsByDir(ctx context.Context, u *unit, partition string, byDir bool,
-) (segments int64, dirs map[string]int, err error) {
+) (segments int64, dirs map[string]dirSegments, err error) {
 	root := u.partition(partition)
 
 	if byDir {
-		dirs = make(map[string]int)
+		dirs = make(map[string]dirSegments)
 	}
 
 	err = s.store.listPaths(ctx, root, func(p string) error {
@@ -436,7 +440,7 @@ func (s *Streamer) segmentsByDir(ctx context.Context, u *unit, partition string,
 		segments++
 
 		if dir := path.Dir(p); dirs != nil && isBelow(dir, root) {
-			dirs[dir]++
+			dirs[dir] = dirs[dir].with(p)
 		}
 
 		return nil
@@ -446,6 +450,30 @@ func (s *Streamer) segmentsByDir(ctx context.Context, u *unit, partition string,
 	}
 
 	return segments, dirs, nil
+}
+
+// dirSegments is which segments one directory holds, told without keeping
+// their names: how many there are, and the sum of the hashes of their paths.
+// Two directories holding the same segments have the same of both, and two
+// holding different ones, as many of them as they may be, all but never have
+// the same sum.
+type dirSegments struct {
+	count int
+	names uint64
+}
+
+// segmentPathSeed seeds the hashes of the paths of segments, which are
+// compared within one process only.
+var segmentPathSeed = maphash.MakeSeed()
+
+// with returns d holding the segment at segmentPath too.
+func (d dirSegments) with(segmentPath string) dirSegments {
+	return dirSegments{count: d.count + 1, names: d.names + maphash.String(segmentPathSeed, segmentPath)}
+}
+
+// merge returns d holding the segments of other too.
+func (d dirSegments) merge(other dirSegments) dirSegments {
+	return dirSegments{count: d.count + other.count, names: d.names + other.names}
 }
 
 // isBelow reports whether dir is root or a directory below it.

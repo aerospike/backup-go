@@ -158,24 +158,36 @@ func TestSegValidator_StoppedRunWritesNoFalseIssues(t *testing.T) {
 	}
 }
 
-// A writer that fails stops the run: it checks no more segments.
+// A writer that fails stops the run: it checks no more segments, whether the
+// segments are parsed or only compared with what their manifest records.
 func TestSegValidator_IssuesWriterFailureStopsTheRun(t *testing.T) {
 	t.Parallel()
 
 	const segments = 10_000
 
 	payload := decodeSegmentHex(t, fixtureSegmentHex)
-	streamer := newStubStreamer(payload, segments)
-	streamer.openFunc = func(string) (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(breakSegment(payload))), nil
+
+	for _, parse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parse=%t", parse), func(t *testing.T) {
+			t.Parallel()
+
+			// A broken segment fails the checksum its manifest records as
+			// much as its parse.
+			streamer := newStubStreamer(payload, segments)
+			streamer.fromManifest = true
+			streamer.recordedChecksum = fixtureSegmentCRC32C
+			streamer.openFunc = func(string) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(breakSegment(payload))), nil
+			}
+
+			v, err := NewSegValidator(streamer, errWriter{err: errWrite}, WithParseSegments(parse), WithParallel(1))
+			require.NoError(t, err)
+
+			_, err = v.Validate(t.Context(), CheckAll)
+			require.ErrorIs(t, err, errWrite)
+			assert.Less(t, streamer.opened.Load(), int64(segments/2), "segments checked after the writer failed")
+		})
 	}
-
-	v, err := NewSegValidator(streamer, errWriter{err: errWrite}, WithParseSegments(true), WithParallel(1))
-	require.NoError(t, err)
-
-	_, err = v.Validate(t.Context(), CheckAll)
-	require.ErrorIs(t, err, errWrite)
-	assert.Less(t, streamer.opened.Load(), int64(segments/2), "segments checked after the writer failed")
 }
 
 // diskBackup is a backup of the query stream written on disk the way the server
@@ -360,6 +372,28 @@ func TestSegValidator_DefaultRunOnDisk(t *testing.T) {
 			assert.True(t, report.Failed())
 		})
 	}
+}
+
+// A run whose streamer refuses to start it, as one serving another run does,
+// reports no progress of that other run.
+func TestSegValidator_ProgressOfARunThatDidNotStart(t *testing.T) {
+	t.Parallel()
+
+	// What the streamer reports is what another run, over a backup holding
+	// nothing, left: every segment named and counted.
+	streamer := newStubStreamer(decodeSegmentHex(t, fixtureSegmentHex), 0)
+	streamer.named.Store(true)
+	streamer.countDone.Store(true)
+	streamer.startErr = streamers.ErrRunning
+
+	v := newTestSegValidator(t, streamer)
+
+	_, err := v.Validate(t.Context(), CheckAll)
+	require.ErrorIs(t, err, streamers.ErrRunning)
+
+	p := v.Progress()
+	assert.Zero(t, p.Pct, "progress of another run")
+	assert.False(t, p.CountDone, "count of another run")
 }
 
 // A Validate called while another goes on is refused, and leaves the progress

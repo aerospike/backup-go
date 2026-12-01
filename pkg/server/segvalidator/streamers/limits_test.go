@@ -32,8 +32,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testDataDir is the data directory the segments of the resolve tests sit in.
-const testDataDir = "bk/data"
+const (
+	// testResolveBackupID is the backup the segments of the resolve tests
+	// belong to.
+	testResolveBackupID = "bk"
+	// testDataDir is the data directory the segments of the resolve tests sit in.
+	testDataDir = testResolveBackupID + "/data"
+)
 
 // A manifest error is an issue of the manifest only when its bytes caused it
 // and the run did not stop the read.
@@ -127,14 +132,14 @@ func TestManifestSegment_ResolveRefusesNamesNoStorageHolds(t *testing.T) {
 		{name: "control character", give: "a\x00b.seg"},
 		{name: "control character in a path", give: "bk/ns/a\nb/x.seg"},
 		{name: "element longer than a file name", give: strings.Repeat("a", maxNameLength+1)},
-		{name: "path longer than a key", give: strings.Repeat("a/", maxKeyLength/2+1) + "x.seg"},
+		{name: "path longer than a key", give: testResolveBackupID + "/" + strings.Repeat("a/", maxKeyLength/2+1) + "x.seg"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := manifestSegment{SegmentName: tt.give}.resolve("", testDataDir, "p0")
+			_, err := manifestSegment{SegmentName: tt.give}.resolve("", testResolveBackupID, testDataDir, "p0")
 			require.ErrorIs(t, err, ErrManifestUnusable)
 		})
 	}
@@ -164,8 +169,8 @@ func TestManifestSegment_ResolveTakesServerNames(t *testing.T) {
 			data: longElement + "/" + testDataDir, want: longElement + "/" + testDataDir + "/p0/" + name,
 		},
 		{
-			name: "full path under a path with a long element", give: "bk/" + name,
-			prefix: longElement, want: longElement + "/bk/" + name,
+			name: "full path under a path with a long element", give: testResolveBackupID + "/" + name,
+			prefix: longElement, want: longElement + "/" + testResolveBackupID + "/" + name,
 		},
 		{
 			name: "key longer than a storage takes", give: name,
@@ -177,7 +182,7 @@ func TestManifestSegment_ResolveTakesServerNames(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := manifestSegment{SegmentName: tt.give}.resolve(tt.prefix, tt.data, "p0")
+			got, err := manifestSegment{SegmentName: tt.give}.resolve(tt.prefix, testResolveBackupID, tt.data, "p0")
 			if tt.wantErr {
 				require.ErrorIs(t, err, ErrManifestUnusable)
 
@@ -294,7 +299,7 @@ func TestCountManifestRecords_ReadsShareOnePool(t *testing.T) {
 
 	b := newTestBackupTree(t, 8, 1, 0, 0)
 	for n := range 6 {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 1)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 1)
 	}
 
 	root := t.TempDir()
@@ -306,7 +311,7 @@ func TestCountManifestRecords_ReadsShareOnePool(t *testing.T) {
 	units, _, err := s.restoredUnits(t.Context())
 	require.NoError(t, err)
 
-	require.NoError(t, s.countManifestRecords(t.Context(), units, countedUnits(units)))
+	require.NoError(t, s.countManifestRecords(t.Context(), units, countedUnits(units), nil))
 	assert.LessOrEqual(t, st.most.Load(), int64(concurrency), "manifests read at once")
 }
 
@@ -354,7 +359,11 @@ func TestStreamer_OneRunAtATime(t *testing.T) {
 	require.Eventually(t, s.running.Load, time.Second, time.Millisecond, "first run started")
 
 	second := make(chan Segment)
-	require.ErrorIs(t, s.StreamSample(t.Context(), 1, second, Handlers{}), ErrRunning)
+	refused := Handlers{
+		Started:  func() { t.Error("Started called for a run that did not start") },
+		Finished: func(*Stats) { t.Error("Finished called for a run that did not start") },
+	}
+	require.ErrorIs(t, s.StreamSample(t.Context(), 1, second, refused), ErrRunning)
 
 	_, open := <-second
 	assert.False(t, open, "out of the refused run left open")
@@ -365,7 +374,31 @@ func TestStreamer_OneRunAtATime(t *testing.T) {
 
 	require.NoError(t, <-done)
 	assert.False(t, s.running.Load(), "run over")
-	require.NoError(t, drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) }))
+
+	// A run that starts reports nothing of the run before it from the moment
+	// it says it started.
+	var (
+		atStart Stats
+		called  bool
+		atEnd   *Stats
+	)
+
+	handlers := Handlers{
+		Started: func() {
+			called = true
+			atStart = s.Stats()
+		},
+		Finished: func(stats *Stats) { atEnd = stats },
+	}
+
+	require.NoError(t, drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, handlers) }))
+	require.True(t, called, "Started not called for a run that started")
+	require.NotNil(t, atEnd, "Finished not called for a run that is over")
+	assert.True(t, atEnd.Named, "naming of the run over not reported")
+	assert.True(t, atEnd.CountDone, "count of the run over not reported")
+	assert.Zero(t, atStart.Segments, "segments of the run before reported at start")
+	assert.False(t, atStart.Named, "naming of the run before reported at start")
+	assert.False(t, atStart.CountDone, "count of the run before reported at start")
 }
 
 // A directory where a segment is looked for is no segment, as a key below
@@ -401,4 +434,64 @@ func TestWithRetryPolicy(t *testing.T) {
 
 	_, err = NewS3(client, testBucket, testBackupID, WithRetryPolicy(models.NewRetryPolicy(0, 0.5, 1)))
 	require.ErrorIs(t, err, errclass.ErrInvalidConfig, "invalid policy")
+}
+
+// A manifest holding one value larger than any the server writes is refused
+// as unusable rather than read whole into memory, whichever field holds it,
+// while a manifest recording many small segments is read whatever its size.
+func TestDecodeManifest_ValueTooLarge(t *testing.T) {
+	t.Parallel()
+
+	// A value is refused once reading it took more than the limit, which a
+	// value a few times as large always does.
+	huge := strings.Repeat("a", 4*maxManifestValue)
+
+	// smallSegment is a segment entry the size the server writes one.
+	const smallSegment = `{"segment_name":"a.seg","size":1}`
+
+	tests := []struct {
+		name    string
+		give    string
+		wantErr bool
+	}{
+		{
+			name:    "segment name",
+			give:    `{"segments":[{"segment_name":"` + huge + `","size":1}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "field skipped over",
+			give:    `{"comment":"` + huge + `","segments":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "key",
+			give:    `{"` + huge + `":1,"segments":[]}`,
+			wantErr: true,
+		},
+		{
+			name: "segment name of half the limit",
+			give: `{"segments":[{"segment_name":"` + strings.Repeat("a", maxManifestValue/2) + `","size":1}]}`,
+		},
+		{
+			name: "many small segments",
+			give: `{"segments":[` + strings.Repeat(smallSegment+`,`, maxManifestValue/16) + smallSegment + `]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, _, err := decodeAll(t, tt.give)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrManifestUnusable)
+				require.ErrorIs(t, err, errValueTooLarge)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
 }

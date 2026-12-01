@@ -28,6 +28,7 @@ import (
 	"github.com/aerospike/backup-go/models"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -54,9 +55,11 @@ type flakyBucket struct {
 	// serves the whole object for one, noETag serves no version, and
 	// endEarly ends a broken body with a clean end after its error, as a
 	// connection that is gone does. short serves half of the object and ends
-	// cleanly, and wrongRange serves the rest of it under a Content-Range of
-	// another range.
+	// cleanly, wrongRange serves the rest of it under a Content-Range of
+	// another range, and changed refuses to resume it as a newer version of
+	// the object replaced the one the download started on.
 	failResume  bool
+	changed     bool
 	ignoreRange bool
 	noETag      bool
 	endEarly    bool
@@ -80,6 +83,10 @@ func (f *flakyBucket) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...f
 	if r := aws.ToString(in.Range); r != "" {
 		if f.failResume {
 			return nil, errStorage
+		}
+
+		if f.changed {
+			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed"}
 		}
 
 		if _, err := fmt.Sscanf(r, "bytes=%d-", &from); err != nil {
@@ -222,6 +229,9 @@ func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 		givePolicy *models.RetryPolicy
 		// wantGets is the number of downloads asked for, 0 for any.
 		wantGets int
+		// wantChanged tells that the read fails with the storage telling
+		// the object changed.
+		wantChanged bool
 	}{
 		{
 			// The download that broke off ends cleanly, as a connection that
@@ -231,14 +241,25 @@ func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 			givePolicy: fast,
 		},
 		{
+			// A refusal no retry changes is not retried: the download
+			// that broke off and the one resuming it are all there is.
 			name:       "range served under another content range",
 			giveBucket: func() *flakyBucket { return &flakyBucket{breaks: 1, wrongRange: true} },
 			givePolicy: fast,
+			wantGets:   2,
 		},
 		{
 			name:       "range ignored",
 			giveBucket: func() *flakyBucket { return &flakyBucket{breaks: 1, ignoreRange: true} },
 			givePolicy: fast,
+			wantGets:   2,
+		},
+		{
+			name:        "object changed",
+			giveBucket:  func() *flakyBucket { return &flakyBucket{breaks: 1, changed: true} },
+			givePolicy:  fast,
+			wantGets:    2,
+			wantChanged: true,
 		},
 		{
 			// A download of no known version is not resumed at all.
@@ -279,6 +300,10 @@ func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 
 			if tt.wantGets > 0 {
 				assert.Len(t, bucket.ranges, tt.wantGets, "downloads asked for")
+			}
+
+			if tt.wantChanged {
+				assert.True(t, isPreconditionFailed(err), "error %v, want the refusal of the storage", err)
 			}
 		})
 	}

@@ -249,7 +249,7 @@ func TestStreaming_SegmentsCarryTheirRound(t *testing.T) {
 			t.Parallel()
 
 			b := newTestBackup(testBackupID)
-			b.queryPartition(testNS, 0, segmentsPerPartition)
+			b.queryPartition(0, segmentsPerPartition)
 
 			if tt.giveIncr != nil {
 				withIncrRecords(t, b, 0, *tt.giveIncr)

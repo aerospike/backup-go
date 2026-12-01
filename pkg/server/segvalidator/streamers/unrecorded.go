@@ -33,10 +33,12 @@ import (
 //
 // Finding them cannot cost a set of every segment of the backup, so it costs a
 // count instead. The manifests say how many segments each directory should
-// hold, a listing says how many it does, and only a directory holding more than
-// it should is looked at closely, by reading its manifests again to name the
-// segments they record. What is held is therefore one number per directory,
-// plus the contents of the directories that turned out to be wrong.
+// hold, a listing says how many it does, and only a directory holding another
+// number than it should is looked at closely, by reading its manifests again to
+// name the segments they record. A directory holding fewer is looked at too: a
+// segment the storage lost would otherwise hide one no manifest names. What is
+// held is therefore one number per directory, plus the contents of the
+// directories that turned out to be wrong.
 
 // recorded is what the manifests of a unit said about the directories of its
 // data: how many segments each of them holds, and which manifests to ask again
@@ -45,23 +47,42 @@ import (
 type recorded struct {
 	mu   sync.Mutex
 	dirs map[string]*recordedDir
+	// broken are the manifests that broke halfway as they were read, which
+	// recorded the segments they named before that.
+	broken map[string]bool
 }
 
 // recordedDir is what the manifests recorded about one directory.
 type recordedDir struct {
 	// manifests are the manifests that recorded a segment of the directory.
 	manifests []string
-	// segments is the number of segments they recorded in it.
-	segments int
+	// segments are the segments they recorded in it.
+	segments dirSegments
 }
 
 // newRecorded creates an empty record.
 func newRecorded() *recorded {
-	return &recorded{dirs: make(map[string]*recordedDir)}
+	return &recorded{dirs: make(map[string]*recordedDir), broken: make(map[string]bool)}
 }
 
-// add notes that a manifest recorded one segment in a directory.
-func (r *recorded) add(dir, manifest string) {
+// broke notes that a manifest broke as it was read.
+func (r *recorded) broke(manifest string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.broken[manifest] = true
+}
+
+// brokeBefore reports whether a manifest broke when it was first read.
+func (r *recorded) brokeBefore(manifest string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.broken[manifest]
+}
+
+// add notes that a manifest recorded the segment at segmentPath in dir.
+func (r *recorded) add(dir, manifest, segmentPath string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -71,7 +92,7 @@ func (r *recorded) add(dir, manifest string) {
 		r.dirs[dir] = found
 	}
 
-	found.segments++
+	found.segments = found.segments.with(segmentPath)
 
 	// A directory is described by a handful of manifests, and the segments of
 	// one manifest arrive together, so this stays a comparison or two.
@@ -98,9 +119,9 @@ func (r *recorded) of(dir string) recordedDir {
 // The segments of the data directories are counted per directory, which the
 // count of the backup running alongside has done already: what it found is
 // used, and the directories are listed here only when it gave up on the unit.
-// A directory holding no more than its manifests recorded is left alone; that
-// is the answer for a backup that is in order, and it costs no listing of its
-// own and no memory.
+// A directory holding as many segments as its manifests recorded is left
+// alone; that is the answer for a backup that is in order, and it costs no
+// listing of its own and no memory.
 func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, uc *unitCount, rec *recorded,
 	out chan<- Segment,
 ) error {
@@ -113,8 +134,8 @@ func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, uc *unitCount,
 	g.SetLimit(s.options.concurrency)
 
 	if ok {
-		for dir, count := range counted {
-			if count <= rec.of(dir).segments {
+		for dir, found := range counted {
+			if found == rec.of(dir).segments {
 				continue
 			}
 
@@ -132,7 +153,7 @@ func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, uc *unitCount,
 
 	// The segments of the data directory itself were named while the
 	// partitions were, so they are counted without listing anything again.
-	if len(u.loose) > 0 && len(u.loose) > rec.of(u.data()).segments {
+	if len(u.loose) > 0 && loose(u) != rec.of(u.data()).segments {
 		g.Go(func() error {
 			return s.sendUnrecorded(gctx, u, u.data(), rec, u.loose, out)
 		})
@@ -141,8 +162,19 @@ func (s *Streamer) streamUnrecorded(ctx context.Context, u *unit, uc *unitCount,
 	return g.Wait()
 }
 
-// reconcilePartition counts what one partition holds and reconciles the
-// directories holding more than their manifests recorded.
+// loose is which segments the data directory of u holds itself.
+func loose(u *unit) dirSegments {
+	var held dirSegments
+
+	for _, f := range u.loose {
+		held = held.with(f.Path)
+	}
+
+	return held
+}
+
+// reconcilePartition lists what one partition holds and reconciles the
+// directories holding other segments than their manifests recorded.
 func (s *Streamer) reconcilePartition(ctx context.Context, u *unit, partition string, rec *recorded,
 	out chan<- Segment,
 ) error {
@@ -151,8 +183,8 @@ func (s *Streamer) reconcilePartition(ctx context.Context, u *unit, partition st
 		return fmt.Errorf("list segments of %s: %w", u.partition(partition), err)
 	}
 
-	for found, count := range listed {
-		if count <= rec.of(found).segments {
+	for found, held := range listed {
+		if held == rec.of(found).segments {
 			continue
 		}
 
@@ -169,15 +201,15 @@ func (s *Streamer) reconcilePartition(ctx context.Context, u *unit, partition st
 //
 // The manifests of the directory are read again to do it, which is the price of
 // not having held what they said the first time. Only a directory that turned
-// out to hold more than it should is worth that, and it holds what one
-// directory holds.
+// out to hold other segments than its manifests recorded is worth that, and it
+// holds what one directory holds.
 func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec *recorded, known []file,
 	out chan<- Segment,
 ) error {
 	found := rec.of(dir)
 	seed := maphash.MakeSeed()
 
-	names, err := s.recordedNames(ctx, u, dir, found.manifests, seed)
+	names, err := s.recordedNames(ctx, u, dir, found.manifests, rec, seed)
 	if err != nil {
 		return err
 	}
@@ -197,7 +229,6 @@ func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec 
 			return nil
 		}
 
-		s.stats.unrecorded.Add(1)
 		s.stats.segments.Add(1)
 
 		seg := u.segmentOf(f)
@@ -216,7 +247,7 @@ func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec 
 		return nil
 	}
 
-	if err := s.store.listFiles(ctx, dir, emit); err != nil {
+	if err := s.store.listFiles(ctx, dir, false, emit); err != nil {
 		return fmt.Errorf("list segments of %s: %w", dir, err)
 	}
 
@@ -225,12 +256,19 @@ func (s *Streamer) sendUnrecorded(ctx context.Context, u *unit, dir string, rec 
 
 // recordedNames reads the manifests of one directory again and returns the
 // segments they record in it, as hashes of their paths: what is needed of them
-// is whether a listed segment is one of them. It returns nothing at all, and no
-// error, for a directory whose manifests cannot be read again, because nothing
-// can be concluded about what it holds. A storage that fails to serve them, or
-// a run that stopped reading them, is the error returned: the backup cannot be
-// read, which ends the run rather than passing over the directory.
-func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manifests []string, seed maphash.Seed,
+// is whether a listed segment is one of them.
+//
+// A manifest that broke the first time it was read breaks where it did again,
+// so the segments it records before that are the ones it was taken to record,
+// and the rest of the directory is what no manifest names, as it is for a
+// manifest that breaks before its first segment. A manifest that was read
+// whole and breaks now leaves the names short of what was recorded, so
+// nothing at all is returned, and no error: nothing can be concluded about
+// what the directory holds. A storage that fails to serve them, or a run that
+// stopped reading them, is the error returned: the backup cannot be read,
+// which ends the run rather than passing over the directory.
+func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manifests []string, rec *recorded,
+	seed maphash.Seed,
 ) (map[uint64]struct{}, error) {
 	names := make(map[uint64]struct{})
 
@@ -241,16 +279,17 @@ func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manif
 				return nil, fmt.Errorf("failed to read manifest %s again: %w", manifestPath, err)
 			}
 
-			// A manifest that was read once and cannot be read again says
-			// nothing new about the backup; the segments it recorded stay
-			// recorded rather than being reported as belonging to nothing.
 			s.logger.DebugContext(ctx, "manifest could not be read again",
 				slog.String("namespace", u.namespace),
 				slog.String("manifest", manifestPath),
 				slog.Any("error", err),
 			)
 
-			return nil, nil
+			// A manifest that broke the first time it was read was reported
+			// then, and what it recorded before it broke is in names already.
+			if !rec.brokeBefore(manifestPath) {
+				return nil, nil
+			}
 		}
 	}
 
@@ -258,7 +297,7 @@ func (s *Streamer) recordedNames(ctx context.Context, u *unit, dir string, manif
 }
 
 // readRecordedNames adds the segments one manifest records in a directory to
-// names.
+// names, those it records before it breaks included.
 func (s *Streamer) readRecordedNames(ctx context.Context, u *unit, dir string, m file, seed maphash.Seed,
 	names map[uint64]struct{},
 ) error {

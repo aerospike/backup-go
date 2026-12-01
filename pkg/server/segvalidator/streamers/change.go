@@ -17,7 +17,6 @@ package streamers
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/aerospike/backup-go/pkg/server/internal/manifestname"
@@ -80,38 +79,22 @@ func parseChangeManifest(manifestPath string) (node string, name manifestname.Na
 // Of manifests of the same regime and timestamp the first one listed is kept,
 // as the server keeps it.
 //
-// limit bounds the manifests the listing looks at, zero meaning all of them. A
-// listing cut short may miss the newest manifest, which is then picked from the
-// ones it looked at. track tells to count what the listing finds in the stats,
-// which a listing going over manifests another one of the run already listed
-// does not.
-func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int, track bool) ([]file, error) {
+// What the listing finds is counted in the stats.
+func (s *Streamer) changeManifests(ctx context.Context, u *unit) ([]file, error) {
 	var (
 		picked     []file
 		newest     file
 		best       manifestname.Name
 		haveNewest bool
-		capped     bool
 		superseded int64
-		scanned    int
 	)
 
-	err := s.store.listFiles(ctx, u.manifests(), func(f file) error {
+	err := s.store.listFiles(ctx, u.manifests(), true, func(f file) error {
 		if !isManifest(f.Path) {
 			return nil
 		}
 
-		if limit > 0 && scanned >= limit {
-			capped = true
-
-			return errStopListing
-		}
-
-		scanned++
-
-		if track {
-			s.stats.manifestsFound.Add(1)
-		}
+		s.stats.manifestsFound.Add(1)
 
 		_, name, ok := parseChangeManifest(f.Path)
 
@@ -133,28 +116,14 @@ func (s *Streamer) changeManifests(ctx context.Context, u *unit, limit int, trac
 		return nil, fmt.Errorf("list manifests of %s: %w", u.manifests(), err)
 	}
 
-	if track {
-		s.stats.superseded.Add(superseded)
-	}
-
-	if capped {
-		s.logger.WarnContext(ctx, "the change stream manifests of the node were not all listed, "+
-			"the newest of them may be missed",
-			slog.String("namespace", u.namespace),
-			slog.String("manifests", u.manifests()),
-			slog.Int("limit", limit),
-		)
-	}
+	s.stats.superseded.Add(superseded)
 
 	if !haveNewest {
 		return picked, nil
 	}
 
-	// Only a listing that saw every manifest of the node knows it is a node the
-	// server restores. A node is counted once, by the unit that is the node.
-	if track && !capped {
-		s.countChangeNode(u)
-	}
+	// A node is counted once, by the unit that is the node.
+	s.countChangeNode(u)
 
 	return append(picked, newest), nil
 }
@@ -171,16 +140,15 @@ func (s *Streamer) countChangeNode(u *unit) {
 }
 
 // listManifests calls fn for every manifest of a unit a restore reads, and
-// stops without failing when fn returns errStopListing. limit bounds the
-// manifests the listing looks at, zero meaning all of them. track tells to
-// count what the listing finds in the stats, see changeManifests.
+// stops without failing when fn returns errStopListing. What the listing finds
+// is counted in the stats, see changeManifests.
 //
 // A query stream is restored from all of its manifests, which are handed over
 // as they are listed. A change stream is restored from the newest manifest of
 // its node, which is only known once all of them have been listed.
-func (s *Streamer) listManifests(ctx context.Context, u *unit, limit int, track bool, fn func(file) error) error {
+func (s *Streamer) listManifests(ctx context.Context, u *unit, fn func(file) error) error {
 	if u.stream == ChangeStream {
-		manifests, err := s.changeManifests(ctx, u, limit, track)
+		manifests, err := s.changeManifests(ctx, u)
 		if err != nil {
 			return err
 		}
@@ -194,27 +162,14 @@ func (s *Streamer) listManifests(ctx context.Context, u *unit, limit int, track 
 		return nil
 	}
 
-	scanned := 0
-
-	err := s.store.listFiles(ctx, u.manifests(), func(f file) error {
+	err := s.store.listFiles(ctx, u.manifests(), true, func(f file) error {
 		if !isManifest(f.Path) {
 			return nil
 		}
 
-		if track {
-			s.stats.manifestsFound.Add(1)
-		}
+		s.stats.manifestsFound.Add(1)
 
-		if err := fn(f); err != nil {
-			return err
-		}
-
-		scanned++
-		if limit > 0 && scanned >= limit {
-			return errStopListing
-		}
-
-		return nil
+		return fn(f)
 	})
 	if err != nil {
 		return fmt.Errorf("list manifests of %s: %w", u.manifests(), err)

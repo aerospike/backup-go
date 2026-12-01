@@ -104,7 +104,11 @@ type Streamer interface {
 	BackupID() string
 	// StreamAll sends every segment of the backup to out and closes it. What
 	// it learns on its way is handed to handlers as it is learned, and it
-	// stops on the first error a handler returns.
+	// stops on the first error a handler returns. It calls handlers.Started
+	// once Stats reports the run it started, which is what Progress waits
+	// for before it takes anything from Stats, and hands handlers.Finished
+	// what Stats reports of the run once it is over, which the report and
+	// Progress take from then on, as another run may clear Stats.
 	StreamAll(ctx context.Context, out chan<- streamers.Segment, handlers streamers.Handlers) error
 	// StreamSample sends n segments picked at random to out and closes it,
 	// handing what it learns to handlers as StreamAll does.
@@ -155,9 +159,15 @@ type SegValidator struct {
 type runProgress struct {
 	collector  *collector
 	sampleSize int
-	// streamed is set once the streamer returned, and over once the run is.
+	// started is set once the streamer started the run: before that, what
+	// it reports is what another run left. streamed is set once the streamer
+	// returned, and over once Validate returns, which is what lets Progress
+	// report 100.
+	started  atomic.Bool
 	streamed atomic.Bool
 	over     atomic.Bool
+	// finished is what the streamer reported of the run once it was over.
+	finished atomic.Pointer[streamers.Stats]
 }
 
 // Option configures a SegValidator.
@@ -249,10 +259,11 @@ func NewSegValidator(streamer Streamer, issues io.Writer, opts ...Option) (*SegV
 // manifest a restore reads, to count the records of the backup, and counts the
 // segments the backup holds by listing the data directories of the streams a
 // restore reads alongside the check, so the report tells how big the backup is
-// next to how much of it was checked. That
-// listing is the part of a sampled run that grows with the backup. A check over
-// before the count waits for it and logs that it does. A count the storage
-// refuses does not fail the run: the report then gives the total as
+// next to how much of it was checked. Reading the manifests and listing the
+// data directories are the parts of a sampled run that grow with the backup,
+// and a sampled run checks its segments once the manifests are read. A check
+// over before the count waits for it and logs that it does. A count the
+// storage refuses does not fail the run: the report then gives the total as
 // models.UnknownTotalSegments.
 //
 // Progress follows the run while it goes on. A SegValidator runs one Validate
@@ -285,7 +296,29 @@ func (v *SegValidator) Validate(
 		c.changeManifests = make(map[string]*changeManifestCount)
 	}
 
+	run := &runProgress{collector: c, sampleSize: sampleSize}
+	v.current.Store(run)
+
+	defer run.over.Store(true)
+
+	if err := v.runChecks(ctx, run); err != nil {
+		return nil, err
+	}
+
+	return v.finishReport(ctx, run)
+}
+
+// runChecks streams the segments of run to a pool of checkers and waits for
+// both the streamer and the checkers to be done.
+func (v *SegValidator) runChecks(ctx context.Context, run *runProgress) error {
+	c := run.collector
+
 	handlers := streamers.Handlers{
+		Started: func() { run.started.Store(true) },
+		Finished: func(stats *streamers.Stats) {
+			final := *stats
+			run.finished.Store(&final)
+		},
 		Issue:          c.addStreamerIssue,
 		Commit:         c.addCommit,
 		ChangeManifest: c.addChangeManifest,
@@ -295,23 +328,20 @@ func (v *SegValidator) Validate(
 	// throttles the streaming instead of letting segments pile up in memory.
 	segments := make(chan streamers.Segment, v.parallel)
 
-	run := &runProgress{collector: c, sampleSize: sampleSize}
-	v.current.Store(run)
-
-	defer run.over.Store(true)
-
 	g, gctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
 		defer run.streamed.Store(true)
 
-		if sampleSize <= CheckAll {
+		if run.sampleSize <= CheckAll {
 			return v.streamer.StreamAll(gctx, segments, handlers)
 		}
 
-		return v.streamer.StreamSample(gctx, sampleSize, segments, handlers)
+		return v.streamer.StreamSample(gctx, run.sampleSize, segments, handlers)
 	})
 
+	// The checkers are waited for apart from the streamer, so that a run whose
+	// segments are all checked can tell it waits for the count.
 	var checkers sync.WaitGroup
 
 	for range v.parallel {
@@ -320,17 +350,7 @@ func (v *SegValidator) Validate(
 		g.Go(func() error {
 			defer checkers.Done()
 
-			for seg := range segments {
-				if err := v.checkSegment(gctx, &seg, c); err != nil {
-					return err
-				}
-
-				if err := gctx.Err(); err != nil {
-					return err
-				}
-			}
-
-			return nil
+			return v.checkAll(gctx, segments, c)
 		})
 	}
 
@@ -338,9 +358,38 @@ func (v *SegValidator) Validate(
 	v.logPendingCount(gctx, run)
 
 	if err := g.Wait(); err != nil {
-		return nil, err
+		// A read the caller stopping the run broke off may fail as the
+		// storage failing, which it is not.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+
+		return err
 	}
 
+	return nil
+}
+
+// checkAll checks every segment received from segments until the channel is
+// closed or the run stops.
+func (v *SegValidator) checkAll(ctx context.Context, segments <-chan streamers.Segment, c *collector) error {
+	for seg := range segments {
+		if err := v.checkSegment(ctx, &seg, c); err != nil {
+			return err
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// finishReport builds the report of a run whose streamer and checkers are
+// done.
+func (v *SegValidator) finishReport(ctx context.Context, run *runProgress) (*models.ValidationReport, error) {
+	c := run.collector
 	streamed := run.stats(v.streamer)
 
 	// A run counting no segment is not a failure by itself: a namespace that
@@ -400,20 +449,28 @@ func (v *SegValidator) logPendingCount(ctx context.Context, run *runProgress) {
 
 // Progress reports how far the run going on is, or the last run once it is
 // over. It is safe to call from another goroutine while Validate runs, which is
-// what it is for, and returns zero values before the first run starts. Right
-// as a run starts, before its streamer clears what the last run counted, it
-// may still tell the count of the last run.
+// what it is for, and returns zero values before the first run starts. It
+// takes nothing from the streamer before the streamer started the run, so it
+// never tells what another run counted, whether the run before it or one
+// another SegValidator sharing the streamer runs.
 func (v *SegValidator) Progress() models.ValidationProgress {
 	r := v.current.Load()
 	if r == nil {
 		return models.ValidationProgress{}
 	}
 
-	streamed := r.stats(v.streamer)
+	// Whether the run is over is read before what it reports, so a run seen
+	// over is seen whole.
+	over := r.over.Load()
+
+	var streamed streamers.Stats
+	if r.started.Load() {
+		streamed = r.stats(v.streamer)
+	}
 
 	c := r.collector
 
-	return progressOf(c.checkedSegments.Load(), c.skippedSegments.Load(), r.sampleSize, &streamed)
+	return progressOf(c.checkedSegments.Load(), c.skippedSegments.Load(), r.sampleSize, over, &streamed)
 }
 
 // stats is what the streamer reports of the run. A streamer that returned
@@ -422,7 +479,14 @@ func (r *runProgress) stats(streamer Streamer) streamers.Stats {
 	// Whether the streamer returned is read before what it reports, so a
 	// count it finished on its way out is seen whole.
 	returned := r.streamed.Load()
-	streamed := streamer.Stats()
+
+	// Once the run is over, what the streamer reports may be another run.
+	var streamed streamers.Stats
+	if final := r.finished.Load(); final != nil {
+		streamed = *final
+	} else {
+		streamed = streamer.Stats()
+	}
 
 	if returned && !streamed.CountDone {
 		streamed.CountDone = true
@@ -435,7 +499,10 @@ func (r *runProgress) stats(streamer Streamer) streamers.Stats {
 // progressOf works out the progress of a run that checked checked segments and
 // skipped skipped of them, asked for sampleSize of them, from what the streamer
 // reports. A segment skipped is one the run is done with, as a checked one is.
-func progressOf(checked, skipped int64, sampleSize int, streamed *streamers.Stats) models.ValidationProgress {
+// over tells that the run is over.
+func progressOf(
+	checked, skipped int64, sampleSize int, over bool, streamed *streamers.Stats,
+) models.ValidationProgress {
 	p := models.ValidationProgress{
 		CheckedSegments:    checked,
 		SkippedSegments:    skipped,
@@ -477,6 +544,14 @@ func progressOf(checked, skipped int64, sampleSize int, streamed *streamers.Stat
 	p.CountedPct = countedPct(streamed)
 	p.Pct = min(p.CheckedPct, p.CountedPct)
 
+	// Every segment checked and every directory counted is not the end of a
+	// run: a sampled one still reads the manifests of the whole backup, a full
+	// one still compares the records of the change stream manifests, and the
+	// segments to check may be an estimate that is short of them.
+	if !over {
+		p.Pct = min(p.Pct, maxPctBeforeOver)
+	}
+
 	return p
 }
 
@@ -502,6 +577,8 @@ func countSucceeded(streamed *streamers.Stats) bool {
 const (
 	// maxPct is the percentage of something done.
 	maxPct = 100
+	// maxPctBeforeOver is the highest progress of a run that is not over.
+	maxPctBeforeOver = maxPct - 1.0/pctPrecision
 	// pctScale turns a ratio into a percentage, and pctPrecision keeps two
 	// decimals of it.
 	pctScale     = 100

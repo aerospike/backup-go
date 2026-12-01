@@ -196,9 +196,12 @@ func TestManifestSegment_Resolve(t *testing.T) {
 	t.Parallel()
 
 	const (
-		data       = "519118324/ns/source-ns1/query-stream/data"
+		data       = testBackupID + "/ns/source-ns1/query-stream/data"
 		prefix     = "backups/daily"
 		prefixData = prefix + "/" + data
+		// otherData is the same data directory in another backup, one
+		// whose id starts with the id of this one.
+		otherData = testBackupID + "0/ns/source-ns1/query-stream/data"
 	)
 
 	tests := []struct {
@@ -244,17 +247,29 @@ func TestManifestSegment_Resolve(t *testing.T) {
 			data:     data,
 			want:     data + "/s0.seg",
 		},
-		{name: "no name", recorded: "  ", data: data, wantErr: true},
+		{name: "no name", recorded: "", data: data, wantErr: true},
+		{
+			name:      "spaces are part of the name",
+			recorded:  " s0.seg ",
+			data:      data,
+			partition: "p7",
+			want:      data + "/p7/ s0.seg ",
+		},
 		{name: "leaving the storage", recorded: "../../etc/passwd", data: data, wantErr: true},
 		{name: "leaving the path", recorded: "../../etc/passwd", prefix: prefix, data: prefixData, wantErr: true},
 		{name: "absolute", recorded: "/etc/passwd", data: data, wantErr: true},
+		{name: "another backup", recorded: otherData + "/p7/s0.seg", data: data, wantErr: true},
+		{name: "another backup under a path", recorded: otherData + "/p7/s0.seg", prefix: prefix, data: prefixData, wantErr: true},
+		{name: "outside any backup", recorded: "other-team/private/blob", data: data, wantErr: true},
+		{name: "the backup itself", recorded: testBackupID + "/", data: data, wantErr: true},
+		{name: "back into the backup", recorded: "x/../" + data + "/p7/s0.seg", data: data, want: data + "/p7/s0.seg"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := manifestSegment{SegmentName: tt.recorded}.resolve(tt.prefix, tt.data, tt.partition)
+			got, err := manifestSegment{SegmentName: tt.recorded}.resolve(tt.prefix, testBackupID, tt.data, tt.partition)
 
 			if tt.wantErr {
 				require.ErrorIs(t, err, ErrManifestUnusable)

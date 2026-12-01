@@ -108,7 +108,7 @@ func TestRetryable(t *testing.T) {
 	}
 }
 
-func TestRetryableStorage(t *testing.T) {
+func TestRetryableS3(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -132,7 +132,7 @@ func TestRetryableStorage(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, RetryableStorage(tt.err))
+			require.Equal(t, tt.want, RetryableS3(tt.err))
 		})
 	}
 }

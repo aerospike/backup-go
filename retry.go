@@ -63,11 +63,11 @@ func Retryable(err error) bool {
 	})
 }
 
-// RetryableStorage is [Retryable] for one storage request, for use as the
-// ShouldRetry of the policy passed to a storage reader or writer. A multipart
-// upload that no longer exists fails every further part, though a new backup
-// attempt starts another upload.
-func RetryableStorage(err error) bool {
+// RetryableS3 is [Retryable] for one S3 request, for use as the ShouldRetry of
+// the policy passed to the S3 reader and writer. A multipart upload that no
+// longer exists fails every further part, though a new backup attempt starts
+// another upload.
+func RetryableS3(err error) bool {
 	apiErr, ok := errors.AsType[smithy.APIError](err)
 
 	return Retryable(err) && (!ok || apiErr.ErrorCode() != "NoSuchUpload")

@@ -153,7 +153,7 @@ func changeNodeWithHistory(b *testBackup) (newest, old []string) {
 
 		b.put(segPath, body)
 		b.put(path.Join(root, manifestDir, fmt.Sprintf(testChangeManifestName, m.regime, m.timestamp, i)),
-			testManifest(testNS, -1, []testSegment{{name: segPath, size: int64(len(body))}}))
+			testManifest(-1, []testSegment{{name: segPath, size: int64(len(body))}}))
 
 		if m.newest {
 			newest = append(newest, segPath)
@@ -178,7 +178,7 @@ func TestStreamAll_ChangeStreamIsReadFromTheNewestManifest(t *testing.T) {
 			t.Parallel()
 
 			s := newTestStreamer(t, tc.store)
-			segments := collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+			segments := collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out, Handlers{}) })
 
 			var recorded, unrecorded []string
 
@@ -201,7 +201,7 @@ func TestStreamAll_ChangeStreamIsReadFromTheNewestManifest(t *testing.T) {
 			assert.EqualValues(t, 4, stats.ManifestsFound)
 			assert.EqualValues(t, 2, stats.ManifestsRead)
 			assert.EqualValues(t, 2, stats.ManifestsSuperseded)
-			assert.Zero(t, stats.ManifestsFailed)
+			assert.Zero(t, stats.ManifestIssues)
 		})
 	}
 }
@@ -218,7 +218,7 @@ func TestStreamSample_ChangeStreamIsSampledFromTheNewestManifest(t *testing.T) {
 
 			s := newTestStreamer(t, tc.store)
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 10, out)
+				return s.StreamSample(t.Context(), 10, false, out, Handlers{})
 			})
 
 			assert.Equal(t, newest, paths(segments))
@@ -236,7 +236,7 @@ func TestStreaming_ChangeManifestTheServerSkipsIsReported(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 1, 1, 1, 1)
-	b.put(testChangeManifestDir+"broken.json", testManifest(testNS, -1, nil))
+	b.put(testChangeManifestDir+"broken.json", testManifest(-1, nil))
 
 	for name, run := range streamRuns(t.Context(), 10) {
 		t.Run(name, func(t *testing.T) {
@@ -248,35 +248,43 @@ func TestStreaming_ChangeManifestTheServerSkipsIsReported(t *testing.T) {
 
 			collect(t, func(out chan<- Segment) error { return run(s, out) })
 
-			stats := s.Stats()
-			require.Len(t, stats.ManifestIssues, 1)
-			require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-			assert.Equal(t, testChangeManifestDir+"broken.json", stats.ManifestIssues[0].Path)
+			issues := issuesOf(s).all()
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			assert.Equal(t, testChangeManifestDir+"broken.json", issues[0].Path)
 		})
 	}
 }
 
 // The server restores the change streams of a bounded number of nodes, which
 // are counted by the manifests a restore reads.
-func TestStreamAll_TooManyChangeStreamNodes(t *testing.T) {
+func TestStreaming_TooManyChangeStreamNodes(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes + 1 {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
-	s := newTestStreamer(t, &localStore{root: root})
 
-	collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+	// A sampled run checks every node too, and reports the issue once.
+	for runName, run := range streamRuns(t.Context(), 1) {
+		t.Run(runName, func(t *testing.T) {
+			t.Parallel()
 
-	stats := s.Stats()
-	require.Len(t, stats.ManifestIssues, 1)
-	require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-	assert.Equal(t, streamRoot(testBackupID, testNS, ChangeStream), stats.ManifestIssues[0].Path)
+			s := newTestStreamer(t, &localStore{root: root})
+
+			collect(t, func(out chan<- Segment) error { return run(s, out) })
+
+			issues := issuesOf(s).all()
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			assert.Equal(t, streamRoot(testBackupID, testNS, ChangeStream), issues[0].Path)
+		})
+	}
 }
 
 // A node holding no manifest whose name the server reads has no change stream
@@ -287,41 +295,43 @@ func TestStreamAll_NodeWithoutAReadableManifestIsNotCounted(t *testing.T) {
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	strayNode := path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), "BB951D8A16DFFFF")
-	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(testNS, -1, nil))
+	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(-1, nil))
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
 	s := newTestStreamer(t, &localStore{root: root})
 
-	collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+	collect(t, func(out chan<- Segment) error {
+		return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
+	})
 
-	stats := s.Stats()
-	require.Len(t, stats.ManifestIssues, 1)
-	assert.Equal(t, path.Join(strayNode, manifestDir, "broken.json"), stats.ManifestIssues[0].Path)
+	issues := issuesOf(s).all()
+	require.Len(t, issues, 1)
+	assert.Equal(t, path.Join(strayNode, manifestDir, "broken.json"), issues[0].Path)
 }
 
-// A sample bounds the listing of a change stream like any other, and picks the
-// newest of the manifests it looked at.
-func TestStreamSample_ChangeManifestListingIsBounded(t *testing.T) {
+// The scan limit does not bound the listing of a change stream: the node is
+// listed in full, and the sample is drawn from its newest manifest alone.
+func TestStreamSample_ChangeManifestListingIsNotBounded(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackup(testBackupID)
-	changeNodeWithHistory(b)
+	newest, _ := changeNodeWithHistory(b)
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
 	s := newTestStreamer(t, &localStore{root: root}, WithScanLimit(1))
 
-	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out) })
+	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, false, out, Handlers{}) })
 
-	assert.Len(t, segments, 1)
+	assert.Equal(t, newest, paths(segments))
 
 	stats := s.Stats()
-	assert.EqualValues(t, 1, stats.ManifestsFound)
+	assert.EqualValues(t, 3, stats.ManifestsFound)
 	assert.EqualValues(t, 1, stats.ManifestsRead)
-	assert.Zero(t, stats.ManifestsSuperseded)
+	assert.EqualValues(t, 2, stats.ManifestsSuperseded)
 }

@@ -53,13 +53,6 @@ func (r Round) String() string {
 // many segments, and holding all of them would cost what the streaming avoids.
 const maxHeldSegments = 4096
 
-// roundedSegment is a segment a manifest records, with the round it was found
-// to belong to.
-type roundedSegment struct {
-	seg   manifestSegment
-	round Round
-}
-
 // heldSegment is a segment a roundSplitter holds back, with its record count.
 type heldSegment[T any] struct {
 	v       T

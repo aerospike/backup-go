@@ -433,7 +433,7 @@ func TestWithRetryPolicy(t *testing.T) {
 	require.True(t, ok, "segments of an S3 streamer")
 	assert.Nil(t, st.retry, "downloads retried with no policy")
 
-	_, err = NewS3(client, testBucket, testBackupID, WithRetryPolicy(models.NewRetryPolicy(0, 0.5, 1)))
+	_, err = NewS3(client, testBucket, testBackupID, WithRetryPolicy(models.NewRetryPolicy(0, 0.5, 1, nil)))
 	require.ErrorIs(t, err, errclass.ErrInvalidConfig, "invalid policy")
 }
 

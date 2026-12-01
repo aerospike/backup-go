@@ -1143,7 +1143,7 @@ func TestClient_randomNodeErrorIsPreserved(t *testing.T) {
 			mockNodeGetter := mocks.NewMockNodeGetter(t)
 			mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrClusterIsEmpty)
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 			err := tt.run(t.Context(), ic)
 			require.Error(t, err)
@@ -2088,7 +2088,7 @@ func TestClient_AbortServerBackup(t *testing.T) {
 	mockNodeGetter := mocks.NewMockNodeGetter(t)
 	mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam).Maybe()
 
-	ic = newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+	ic = newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 	err = ic.AbortBackup(t.Context(), testBackupID)
 
@@ -2124,7 +2124,7 @@ func TestClient_AbortRestore(t *testing.T) {
 				mockNodeGetter := mocks.NewMockNodeGetter(t)
 				mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam)
 
-				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries))
+				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries, nil))
 
 				return ic, t.Context()
 			},
@@ -2149,7 +2149,7 @@ func TestClient_AbortRestore(t *testing.T) {
 
 				// The backoff must be long enough for the canceled context, and not
 				// the elapsed delay, to end the wait between the attempts.
-				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(time.Hour, 1, testMaxRetries))
+				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(time.Hour, 1, testMaxRetries, nil))
 
 				return ic, ctx
 			},
@@ -2580,7 +2580,7 @@ func TestClient_StartJobID(t *testing.T) {
 			mockNodeGetter := mocks.NewMockNodeGetter(t)
 			mockNodeGetter.EXPECT().GetRandomNode().Return(nil, a.ErrInvalidParam).Times(testCalls)
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 			ids := make(map[string]struct{}, testCalls)
 
@@ -2659,7 +2659,7 @@ func TestClient_RetriesAreNotNested(t *testing.T) {
 			// A single inactive node keeps it going.
 			mockNodeGetter.EXPECT().GetNodes().Return([]*a.Node{{}}).Maybe()
 
-			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries))
+			ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, testMaxRetries, nil))
 
 			err := tt.call(t.Context(), ic)
 
@@ -3420,7 +3420,7 @@ func TestRetryOnPrincipal(t *testing.T) {
 				Return(map[string]string{tt.statusCmd: tt.statusResp}, nil).Once()
 
 			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
-			policy := models.NewRetryPolicy(time.Millisecond, 1, 1)
+			policy := models.NewRetryPolicy(time.Millisecond, 1, 1, nil)
 			principal := func() (infoGetter, error) { return node, nil }
 
 			err := retryOnPrincipal(t.Context(), policy, principal, func(n infoGetter, attempts *retryAttempts) error {
@@ -3469,7 +3469,7 @@ func TestRetryOnPrincipal_OutcomeUnknown(t *testing.T) {
 			t.Parallel()
 
 			node := mocks.NewMockinfoGetter(t)
-			policy := models.NewRetryPolicy(time.Millisecond, 1, uint(len(tt.give)-1))
+			policy := models.NewRetryPolicy(time.Millisecond, 1, uint(len(tt.give)-1), nil)
 
 			var attempt int
 
@@ -3541,7 +3541,7 @@ func TestRetryOnPrincipal_ShouldRetry(t *testing.T) {
 			t.Parallel()
 
 			node := mocks.NewMockinfoGetter(t)
-			policy := models.NewRetryPolicy(0, 1, testMaxRetries)
+			policy := models.NewRetryPolicy(0, 1, testMaxRetries, nil)
 			policy.ShouldRetry = func(err error) bool {
 				code, ok := ResultCode(err)
 
@@ -3581,7 +3581,7 @@ func TestRetryOnPrincipal_OutcomeUnknownCanceled(t *testing.T) {
 
 	node := mocks.NewMockinfoGetter(t)
 	// The backoff outlasts the test, so only the cancellation ends the wait.
-	policy := models.NewRetryPolicy(time.Hour, 1, 2)
+	policy := models.NewRetryPolicy(time.Hour, 1, 2, nil)
 	principal := func() (infoGetter, error) { return node, nil }
 
 	var sent int
@@ -3717,7 +3717,7 @@ func TestOpenRestoreWithRetry(t *testing.T) {
 				Return(map[string]string{testRestoreOpenCmd: testRestoreNotGated}, nil).Once()
 
 			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
-			policy := models.NewRetryPolicy(time.Millisecond, 1, 1)
+			policy := models.NewRetryPolicy(time.Millisecond, 1, 1, nil)
 			principal := func() (infoGetter, error) { return node, nil }
 
 			err := retryOnPrincipal(t.Context(), policy, principal,
@@ -4179,7 +4179,7 @@ func TestClient_GetClusterStableNoNodes(t *testing.T) {
 	mockNodeGetter := mocks.NewMockNodeGetter(t)
 	mockNodeGetter.EXPECT().GetNodes().Return(nil).Once()
 
-	ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0))
+	ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
 
 	got, err := ic.GetClusterStable(t.Context(), testStableNamespace, false)
 

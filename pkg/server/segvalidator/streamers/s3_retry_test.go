@@ -168,7 +168,7 @@ func TestS3Store_DownloadIsRetried(t *testing.T) {
 	t.Parallel()
 
 	body := []byte(strings.Repeat(testBodyPattern, 100))
-	fast := models.NewRetryPolicy(0, 1, 2)
+	fast := models.NewRetryPolicy(0, 1, 2, nil)
 
 	tests := []struct {
 		name       string
@@ -180,7 +180,7 @@ func TestS3Store_DownloadIsRetried(t *testing.T) {
 		{name: "broken off once", giveBreaks: 1, givePolicy: fast},
 		{name: "broken off as often in a row as retried", giveBreaks: 2, givePolicy: fast},
 		{name: "broken off more often in a row than retried", giveBreaks: 3, givePolicy: fast, wantErr: true},
-		{name: "no retries", giveBreaks: 1, givePolicy: models.NewRetryPolicy(0, 1, 0), wantErr: true},
+		{name: "no retries", giveBreaks: 1, givePolicy: models.NewRetryPolicy(0, 1, 0, nil), wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -221,7 +221,7 @@ func TestS3Store_DownloadThatCannotBeResumed(t *testing.T) {
 	t.Parallel()
 
 	body := []byte(strings.Repeat(testBodyPattern, 100))
-	fast := models.NewRetryPolicy(0, 1, 2)
+	fast := models.NewRetryPolicy(0, 1, 2, nil)
 
 	tests := []struct {
 		name       string
@@ -318,7 +318,7 @@ func TestWalkManifest_BrokenOffDownloadIsNoIssue(t *testing.T) {
 	manifest := b.manifestPath(0)
 
 	bucket := &flakyBucket{body: b.files[manifest], breaks: 10}
-	s := newTestStreamer(t, &s3Store{client: bucket, bucket: testBucket}, WithRetryPolicy(models.NewRetryPolicy(0, 1, 1)))
+	s := newTestStreamer(t, &s3Store{client: bucket, bucket: testBucket}, WithRetryPolicy(models.NewRetryPolicy(0, 1, 1, nil)))
 
 	u := unit{namespace: testNS, stream: QueryStream, root: streamRoot(testBackupID, testNS, QueryStream)}
 

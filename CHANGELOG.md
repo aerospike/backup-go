@@ -134,16 +134,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   run sharing its streamer with another `SegValidator` never reports what the other one
   counted. (BKRS-573)
 - `models.RetryPolicy.ShouldRetry` is an optional predicate that tells which errors are worth
-  another attempt. Before, `RetryPolicy.Do` retried every error until the attempts ran out, so an
-  error that can never clear, such as bad credentials or an invalid parameter, still cost the
-  whole backoff. Now, if `ShouldRetry` is set and rejects the error of an attempt that has
-  retries left, `Do` stops at once and returns an error that wraps both that error and the new
-  `models.ErrNotRetryable`; `ErrNotRetryable` marks such an early stop, not every error the
-  predicate would reject. If `ShouldRetry` is nil, every error is retried as before.
-  `asinfo.ResultCode` returns the Aerospike result code an error carries, from the server's
-  answer to an info command or from the client, so that such a predicate can tell, for example,
-  `PARAMETER_ERROR` or `NOT_AUTHENTICATED` from a transient error without matching the message.
-  (BKRS-572)
+  another attempt. Before, `RetryPolicy.Do` retried every error until the attempts ran out. Now,
+  if `ShouldRetry` rejects an error, `Do` stops at once and returns an error wrapping both it and
+  the new `models.ErrNotRetryable`. If `ShouldRetry` is nil, every error is retried as before.
+  `asinfo.ResultCode` returns the Aerospike result code an error carries, so a predicate can
+  match codes such as `PARAMETER_ERROR` instead of messages. (BKRS-572)
 
 ### Changed
 
@@ -285,16 +280,15 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `pkg/server/segvalidator` run without `WithParseSegments(true)` sets it, as it skips a
   segment no manifest records: before, such a run could check fewer segments than asked for,
   for example 7 out of 10, although the manifests recorded enough. (BKRS-573)
-- `models.RetryPolicy` has a func field, `ShouldRetry`, so its values can no longer be compared
-  with `==` or used as map keys, and `reflect.DeepEqual` (so `assert.Equal`) reports two
-  policies with a non-nil `ShouldRetry` as different. The field is skipped by JSON and YAML
-  encoding, so an encoded policy is unchanged, and so are JSON logs of it. In text logs and in
-  `fmt` `%v` output, a policy now also shows `ShouldRetry`, as `<nil>` or a function address.
+- `models.NewRetryPolicy` takes a fourth parameter, `shouldRetry`, stored in
+  `RetryPolicy.ShouldRetry`. Existing calls must pass `nil` to keep retrying every error.
   (BKRS-572)
+- `models.RetryPolicy` has a func field, `ShouldRetry`, so its values can no longer be compared
+  with `==` or used as map keys, and `reflect.DeepEqual` reports two policies with a non-nil
+  `ShouldRetry` as different. The field is skipped by JSON and YAML encoding. (BKRS-572)
 - The error of `asinfo.Client.StartBackup` and `asinfo.Client.StartRestore` after a failed
-  start whose status could not be read keeps the status error as text only: `errors.Is` and
-  `errors.As` match the start error alone, so the result code of the start is not mixed up with
-  the one of the status lookup. (BKRS-572)
+  start whose status could not be read keeps the status error as text only, so `errors.Is`,
+  `errors.As` and `asinfo.ResultCode` see the start error alone. (BKRS-572)
 
 ### Removed
 

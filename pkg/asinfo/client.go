@@ -133,22 +133,14 @@ var (
 	secretAgentValRegex = regexp.MustCompile(`(.+?)=secrets:(.+?):(.+?)`)
 )
 
-// ResultCode returns the Aerospike result code that err carries, for a
-// [models.RetryPolicy.ShouldRetry] predicate to tell failures a retry cannot
-// change, such as [atypes.PARAMETER_ERROR] or [atypes.NOT_AUTHENTICATED], from
-// transient ones. It returns false if err carries no code.
+// ResultCode returns the Aerospike result code that err carries, or false if
+// it carries none. Use it in a [models.RetryPolicy.ShouldRetry] predicate to
+// stop retrying codes such as [atypes.PARAMETER_ERROR].
 //
-// It looks first for an answer the server gave an info command in the form
-// "ERROR:<code>:<message>", then for an error raised by the Aerospike client.
-// If err joins several errors, such as those of several nodes, the first
-// answer with a code found depth-first decides, then the first client error.
-//
-// For a client error it returns the code of the outermost [a.AerospikeError];
-// match the codes wrapped inside it with [a.AerospikeError.Matches]. The client
-// reports some failures, such as a login refused on a pooled connection, only
-// as [atypes.NO_AVAILABLE_CONNECTIONS_TO_NODE]. The client's exported error
-// values, such as [a.ErrNotAuthenticated], are not matched: the client returns
-// copies of them, which are. Test a predicate with an [a.AerospikeError] value.
+// A server answer to an info command ("ERROR:<code>:<message>") takes
+// precedence over a client error; for a joined error, the first code found
+// depth-first wins. For a client error it is the code of the outermost
+// [a.AerospikeError].
 func ResultCode(err error) (atypes.ResultCode, bool) {
 	if code, ok := answerCode(err); ok {
 		return code, true

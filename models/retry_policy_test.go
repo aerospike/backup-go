@@ -39,7 +39,7 @@ func TestNewRetryPolicy(t *testing.T) {
 	t.Run("Creates policy with given values", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, nil)
 
 		require.NotNil(t, policy)
 		require.Equal(t, testBaseTimeout, policy.BaseTimeout)
@@ -50,7 +50,7 @@ func TestNewRetryPolicy(t *testing.T) {
 	t.Run("Creates policy with zero values", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(0, 1.0, 0)
+		policy := NewRetryPolicy(0, 1.0, 0, nil)
 
 		require.NotNil(t, policy)
 		require.Equal(t, time.Duration(0), policy.BaseTimeout)
@@ -65,7 +65,7 @@ func TestNewRetryPolicy(t *testing.T) {
 		largeMultiplier := 10.0
 		largeMaxRetries := uint(1000)
 
-		policy := NewRetryPolicy(largeTimeout, largeMultiplier, largeMaxRetries)
+		policy := NewRetryPolicy(largeTimeout, largeMultiplier, largeMaxRetries, nil)
 
 		require.NotNil(t, policy)
 		require.Equal(t, largeTimeout, policy.BaseTimeout)
@@ -76,10 +76,30 @@ func TestNewRetryPolicy(t *testing.T) {
 	t.Run("Creates policy with fractional multiplier", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, 1.5, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, 1.5, testMaxRetries, nil)
 
 		require.NotNil(t, policy)
 		require.InDelta(t, 1.5, policy.Multiplier, 1e-6)
+	})
+
+	t.Run("Stores shouldRetry", func(t *testing.T) {
+		t.Parallel()
+
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, onlyTransient)
+
+		require.NotNil(t, policy)
+		require.NotNil(t, policy.ShouldRetry)
+		assert.True(t, policy.ShouldRetry(errTestTransient))
+		assert.False(t, policy.ShouldRetry(errTestPermanent))
+	})
+
+	t.Run("Keeps nil shouldRetry", func(t *testing.T) {
+		t.Parallel()
+
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, nil)
+
+		require.NotNil(t, policy)
+		assert.Nil(t, policy.ShouldRetry)
 	})
 }
 
@@ -104,7 +124,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Valid policy passes validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, nil)
 
 		err := policy.Validate()
 
@@ -124,7 +144,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Zero max retries passes validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, 0)
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, 0, nil)
 
 		err := policy.Validate()
 
@@ -134,7 +154,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Negative base timeout fails validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(-1*time.Second, testMultiplier, testMaxRetries)
+		policy := NewRetryPolicy(-1*time.Second, testMultiplier, testMaxRetries, nil)
 
 		err := policy.Validate()
 
@@ -145,7 +165,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Zero multiplier fails validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, 0, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, 0, testMaxRetries, nil)
 
 		err := policy.Validate()
 
@@ -156,7 +176,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Negative multiplier fails validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, -1.5, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, -1.5, testMaxRetries, nil)
 
 		err := policy.Validate()
 
@@ -167,7 +187,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Multiplier less than 1 fails validation", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, 0.5, testMaxRetries)
+		policy := NewRetryPolicy(testBaseTimeout, 0.5, testMaxRetries, nil)
 
 		err := policy.Validate()
 
@@ -178,7 +198,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Valid policy with minimum values", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(0, 1.0, 0)
+		policy := NewRetryPolicy(0, 1.0, 0, nil)
 
 		err := policy.Validate()
 
@@ -188,7 +208,7 @@ func TestRetryPolicy_Validate(t *testing.T) {
 	t.Run("Valid policy with large max retries", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, 10000)
+		policy := NewRetryPolicy(testBaseTimeout, testMultiplier, 10000, nil)
 
 		err := policy.Validate()
 
@@ -209,7 +229,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 	}{
 		{
 			name:   "success on first attempt",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -222,7 +242,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "success on second attempt",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -238,7 +258,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "success on third attempt",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -254,7 +274,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "all attempts fail",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 2),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 2, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -267,7 +287,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "no retries (MaxRetries=0)",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 0),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 0, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -280,7 +300,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "context canceled during retry",
-			policy: NewRetryPolicy(100*time.Millisecond, 2.0, 5),
+			policy: NewRetryPolicy(100*time.Millisecond, 2.0, 5, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -321,7 +341,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "success with MaxRetries=1",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 1),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 1, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -334,7 +354,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 		},
 		{
 			name:   "all attempts fail with MaxRetries=1",
-			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 1),
+			policy: NewRetryPolicy(10*time.Millisecond, 2.0, 1, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -349,7 +369,7 @@ func TestRetryPolicy_Do(t *testing.T) {
 			// A zero base timeout is valid and means immediate retries. It must
 			// still go through the backoff sleep without panicking.
 			name:   "zero base timeout retries immediately",
-			policy: NewRetryPolicy(0, 1.0, testMaxRetries),
+			policy: NewRetryPolicy(0, 1.0, testMaxRetries, nil),
 			operation: func() (callCount *int, operation func() error) {
 				count := 0
 				return &count, func() error {
@@ -397,8 +417,8 @@ func TestRetryPolicy_Do_CanceledContext(t *testing.T) {
 		name   string
 		policy *RetryPolicy
 	}{
-		{name: "with retries", policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3)},
-		{name: "no retries", policy: NewRetryPolicy(10*time.Millisecond, 2.0, 0)},
+		{name: "with retries", policy: NewRetryPolicy(10*time.Millisecond, 2.0, 3, nil)},
+		{name: "no retries", policy: NewRetryPolicy(10*time.Millisecond, 2.0, 0, nil)},
 		{name: "nil policy", policy: nil},
 	}
 
@@ -429,7 +449,7 @@ func TestRetryPolicy_Do_CanceledBetweenImmediateRetries(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 
 	calls := 0
-	err := NewRetryPolicy(0, 1.0, 5).Do(ctx, func() error {
+	err := NewRetryPolicy(0, 1.0, 5, nil).Do(ctx, func() error {
 		calls++
 
 		cancel()
@@ -500,7 +520,7 @@ func TestRetryPolicy_calculateDelay(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			policy := NewRetryPolicy(tt.baseTimeout, tt.multiplier, testMaxRetries)
+			policy := NewRetryPolicy(tt.baseTimeout, tt.multiplier, testMaxRetries, nil)
 
 			var delay time.Duration
 
@@ -520,7 +540,7 @@ func TestRetryPolicy_Do_ErrorMessages(t *testing.T) {
 	t.Run("error message contains attempt count", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(10*time.Millisecond, 2.0, 2)
+		policy := NewRetryPolicy(10*time.Millisecond, 2.0, 2, nil)
 		ctx := t.Context()
 
 		err := policy.Do(ctx, func() error {
@@ -535,7 +555,7 @@ func TestRetryPolicy_Do_ErrorMessages(t *testing.T) {
 	t.Run("context error is joined with last operation error", func(t *testing.T) {
 		t.Parallel()
 
-		policy := NewRetryPolicy(100*time.Millisecond, 2.0, 5)
+		policy := NewRetryPolicy(100*time.Millisecond, 2.0, 5, nil)
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
 
@@ -553,7 +573,7 @@ func TestRetryPolicy_Do_ErrorMessages(t *testing.T) {
 func TestRetryPolicy_Do_ThreadSafety(t *testing.T) {
 	t.Parallel()
 
-	policy := NewRetryPolicy(10*time.Millisecond, 2.0, 3)
+	policy := NewRetryPolicy(10*time.Millisecond, 2.0, 3, nil)
 	const numGoroutines = 100
 	errChan := make(chan error, numGoroutines)
 
@@ -669,15 +689,14 @@ func TestRetryPolicy_Do_ShouldRetry(t *testing.T) {
 				lastErr       error
 			)
 
-			policy := NewRetryPolicy(0, testMultiplier, tt.giveMaxRetries)
-			policy.ShouldRetry = func(err error) bool {
+			policy := NewRetryPolicy(0, testMultiplier, tt.giveMaxRetries, func(err error) bool {
 				checks++
 
 				// The predicate gets the error of the attempt as it is.
 				assert.Same(t, lastErr, err)
 
 				return onlyTransient(err)
-			}
+			})
 
 			err := policy.Do(t.Context(), func() error {
 				lastErr = tt.giveErrs[min(calls, len(tt.giveErrs)-1)]
@@ -702,12 +721,11 @@ func TestRetryPolicy_Do_ShouldRetrySuccess(t *testing.T) {
 
 	var calls, checks int
 
-	policy := NewRetryPolicy(0, testMultiplier, testMaxRetries)
-	policy.ShouldRetry = func(err error) bool {
+	policy := NewRetryPolicy(0, testMultiplier, testMaxRetries, func(err error) bool {
 		checks++
 
 		return onlyTransient(err)
-	}
+	})
 
 	err := policy.Do(t.Context(), func() error {
 		calls++
@@ -744,12 +762,11 @@ func TestRetryPolicy_Do_ShouldRetryCanceled(t *testing.T) {
 
 			var calls, checks int
 
-			policy := NewRetryPolicy(0, testMultiplier, testMaxRetries)
-			policy.ShouldRetry = func(error) bool {
+			policy := NewRetryPolicy(0, testMultiplier, testMaxRetries, func(error) bool {
 				checks++
 
 				return tt.giveShouldRetry
-			}
+			})
 
 			err := policy.Do(ctx, func() error {
 				calls++
@@ -799,9 +816,8 @@ func TestRetryPolicy_JSON(t *testing.T) {
 	want := fmt.Sprintf(`{"BaseTimeout":%d,"Multiplier":%v,"MaxRetries":%d}`,
 		testBaseTimeout.Nanoseconds(), testMultiplier, testMaxRetries)
 
-	policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries)
-	withPredicate := *policy
-	withPredicate.ShouldRetry = onlyTransient
+	policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, nil)
+	withPredicate := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, onlyTransient)
 
 	tests := []struct {
 		name string
@@ -809,11 +825,11 @@ func TestRetryPolicy_JSON(t *testing.T) {
 		want string
 	}{
 		{name: "pointer without predicate", give: policy, want: want},
-		{name: "pointer with predicate", give: &withPredicate, want: want},
-		{name: "value with predicate", give: withPredicate, want: want},
+		{name: "pointer with predicate", give: withPredicate, want: want},
+		{name: "value with predicate", give: *withPredicate, want: want},
 		{
 			name: "inside a struct",
-			give: struct{ Policy *RetryPolicy }{Policy: &withPredicate},
+			give: struct{ Policy *RetryPolicy }{Policy: withPredicate},
 			want: `{"Policy":` + want + `}`,
 		},
 	}
@@ -834,14 +850,13 @@ func TestRetryPolicy_JSON(t *testing.T) {
 func TestRetryPolicy_YAML(t *testing.T) {
 	t.Parallel()
 
-	policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries)
-	withPredicate := *policy
-	withPredicate.ShouldRetry = onlyTransient
+	policy := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, nil)
+	withPredicate := NewRetryPolicy(testBaseTimeout, testMultiplier, testMaxRetries, onlyTransient)
 
 	want, err := yaml.Marshal(policy)
 	require.NoError(t, err)
 
-	got, err := yaml.Marshal(&withPredicate)
+	got, err := yaml.Marshal(withPredicate)
 	require.NoError(t, err)
 	assert.Equal(t, string(want), string(got))
 }

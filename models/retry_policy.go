@@ -48,38 +48,29 @@ type RetryPolicy struct {
 	// If set to 0, no retries will be performed.
 	MaxRetries uint
 
-	// ShouldRetry reports whether a failed attempt is worth another try. It is
-	// called with the error of each failed attempt that has retries left, unless
-	// ctx is already done; if it returns false, Do stops at once and returns an
-	// error that wraps both that error and [ErrNotRetryable]. It may be called
-	// from several goroutines at once, so it must be safe for concurrent use.
-	// If nil, every error is retried.
-	//
-	// The predicate applies in every component the policy is passed to, and
-	// each of them hands it errors of its own shape. Give each component its own
-	// RetryPolicy value when they need different predicates. A component may
-	// count or prepare a retry, such as reopening a stream, before the
-	// predicate rejects it.
-	//
-	// Because of this field, RetryPolicy values cannot be compared with == or
-	// used as map keys, and reflect.DeepEqual reports two policies with a
-	// non-nil ShouldRetry as different. The field is skipped by JSON and YAML
-	// encoding.
+	// ShouldRetry reports whether an error is worth another attempt. If it
+	// returns false, Do stops and returns an error wrapping both err and
+	// [ErrNotRetryable]. If nil, every error is retried. It must be safe for
+	// concurrent use.
 	ShouldRetry func(err error) bool `json:"-" yaml:"-"`
 }
 
 // NewRetryPolicy returns new configuration for retry attempts in case of failures.
-func NewRetryPolicy(baseTimeout time.Duration, multiplier float64, maxRetries uint) *RetryPolicy {
+// A nil shouldRetry retries every error, see [RetryPolicy.ShouldRetry].
+func NewRetryPolicy(
+	baseTimeout time.Duration, multiplier float64, maxRetries uint, shouldRetry func(err error) bool,
+) *RetryPolicy {
 	return &RetryPolicy{
 		BaseTimeout: baseTimeout,
 		Multiplier:  multiplier,
 		MaxRetries:  maxRetries,
+		ShouldRetry: shouldRetry,
 	}
 }
 
 // NewDefaultRetryPolicy returns a new RetryPolicy with default values.
 func NewDefaultRetryPolicy() *RetryPolicy {
-	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3)
+	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3, nil)
 }
 
 // Validate checks retry policy values.

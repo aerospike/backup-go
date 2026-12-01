@@ -16,11 +16,13 @@ package asinfo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
+	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
@@ -130,6 +132,57 @@ var (
 
 	secretAgentValRegex = regexp.MustCompile(`(.+?)=secrets:(.+?):(.+?)`)
 )
+
+// ResultCode returns the Aerospike result code that err carries, for a
+// [models.RetryPolicy.ShouldRetry] predicate to tell failures a retry cannot
+// change, such as [atypes.PARAMETER_ERROR] or [atypes.NOT_AUTHENTICATED], from
+// transient ones. It returns false if err carries no code.
+//
+// It looks first for an answer the server gave an info command in the form
+// "ERROR:<code>:<message>", then for an error raised by the Aerospike client.
+// If err joins several errors, such as those of several nodes, the first
+// answer with a code found depth-first decides, then the first client error.
+//
+// For a client error it returns the code of the outermost [a.AerospikeError];
+// match the codes wrapped inside it with [a.AerospikeError.Matches]. The client
+// reports some failures, such as a login refused on a pooled connection, only
+// as [atypes.NO_AVAILABLE_CONNECTIONS_TO_NODE]. The client's exported error
+// values, such as [a.ErrNotAuthenticated], are not matched: the client returns
+// copies of them, which are. Test a predicate with an [a.AerospikeError] value.
+func ResultCode(err error) (atypes.ResultCode, bool) {
+	if code, ok := answerCode(err); ok {
+		return code, true
+	}
+
+	if aErr, ok := errors.AsType[*a.AerospikeError](err); ok {
+		return aErr.ResultCode, true
+	}
+
+	return 0, false
+}
+
+// answerCode returns the result code of the first server answer with a code
+// in the tree of err, walked depth-first like errors.As does.
+func answerCode(err error) (atypes.ResultCode, bool) {
+	//nolint:errorlint // errors.As stops at the first *cmdRespError; the walk must go past ones without a code.
+	if respErr, ok := err.(*cmdRespError); ok && respErr.code != cmdRespNoCode {
+		return atypes.ResultCode(respErr.code), true
+	}
+
+	//nolint:errorlint // Unwraps by hand to continue the walk that errors.As cannot do, see above.
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return answerCode(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			if code, ok := answerCode(e); ok {
+				return code, true
+			}
+		}
+	}
+
+	return 0, false
+}
 
 // infoGetter defines the methods for doing info requests with the Aerospike database.
 // Is used for tests.

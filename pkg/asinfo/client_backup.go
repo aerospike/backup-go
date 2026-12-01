@@ -74,8 +74,10 @@ func (ic *Client) sendStartBackup(node infoGetter, cmd, statusCmd string, attemp
 			return fmt.Errorf("failed to start backup: %w", startErr)
 		}
 
-		return fmt.Errorf("failed to start backup: %w (backup status unavailable: %w)",
-			startErr, statusErr)
+		// The status error is kept as text only, so that the error chain holds
+		// the error of the start alone, see [ResultCode].
+		return fmt.Errorf("failed to start backup: %w (backup status unavailable: %s)",
+			startErr, statusErr.Error())
 	}
 
 	// Any state means the server got the command. What the job does next is
@@ -152,7 +154,10 @@ func (ic *Client) StartRestore(ctx context.Context, request *infomodels.RequestR
 //
 // A failure wraps [ErrOutcomeUnknown] if any attempt may have reached the
 // server: the server may still apply such a command after it answered, so even
-// a later lookup that finds no effect does not rule it out.
+// a later lookup that finds no effect does not rule it out. A
+// [models.RetryPolicy.ShouldRetry] predicate that rejects a conclusive answer
+// still ends with ErrOutcomeUnknown after such an attempt, where a further
+// attempt might have settled the outcome.
 func retryOnPrincipal(ctx context.Context, policy *models.RetryPolicy, principal func() (infoGetter, error),
 	send func(node infoGetter, attempts *retryAttempts) error,
 ) error {
@@ -199,8 +204,10 @@ func (ic *Client) sendStartRestore(node infoGetter, cmd, statusCmd string, attem
 			return fmt.Errorf("failed to start restore: %w", startErr)
 		}
 
-		return fmt.Errorf("failed to start restore: %w (restore status unavailable: %w)",
-			startErr, statusErr)
+		// The status error is kept as text only, so that the error chain holds
+		// the error of the start alone, see [ResultCode].
+		return fmt.Errorf("failed to start restore: %w (restore status unavailable: %s)",
+			startErr, statusErr.Error())
 	}
 
 	// Any state means the server got the command. What the job does next is
@@ -475,9 +482,10 @@ func noRestoreStateErr(namespace, jobID string) error {
 // The clear drops the data of the namespace on the node. The server accepts it
 // only for a namespace with storage-engine device, and from a user with the
 // restore permission and the truncate permission on the namespace. It refuses
-// it otherwise, and the refusal is retried like any other error, although a
-// retry cannot change it. On a strong consistency namespace, every node must be
-// cleared with no cluster change between the first clear and the last.
+// it otherwise, and the refusal is retried like any other error unless the
+// ShouldRetry predicate of the retry policy rejects it, although a retry cannot
+// change it. On a strong consistency namespace, every node must be cleared with
+// no cluster change between the first clear and the last.
 func (ic *Client) ClearRestoreStorage(ctx context.Context, namespace, jobID string) error {
 	statusCmd, err := ic.cmds.restoreStatus(jobID)
 	if err != nil {

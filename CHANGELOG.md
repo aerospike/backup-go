@@ -87,6 +87,17 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - `ResponseRestoreState.GenerationSkipped` reports `generation_skipped` of a fuzzy restore: the
   records of `Filtered` left as they are because the live record's generation is not lower than
   the backup copy's. Merged across the nodes, it is summed. (BKRS-609)
+- `models.RetryPolicy.ShouldRetry` is an optional predicate that tells which errors are worth
+  another attempt. Before, `RetryPolicy.Do` retried every error until the attempts ran out, so an
+  error that can never clear, such as bad credentials or an invalid parameter, still cost the
+  whole backoff. Now, if `ShouldRetry` is set and rejects the error of an attempt that has
+  retries left, `Do` stops at once and returns an error that wraps both that error and the new
+  `models.ErrNotRetryable`; `ErrNotRetryable` marks such an early stop, not every error the
+  predicate would reject. If `ShouldRetry` is nil, every error is retried as before.
+  `asinfo.ResultCode` returns the Aerospike result code an error carries, from the server's
+  answer to an info command or from the client, so that such a predicate can tell, for example,
+  `PARAMETER_ERROR` or `NOT_AUTHENTICATED` from a transient error without matching the message.
+  (BKRS-572)
 
 ### Changed
 
@@ -134,6 +145,16 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   keep `-` (`job-id`, `backup-id`, `backup-rps`, ...). A server that still sends the old names
   is no longer supported. The fields of `ResponseBackupState` and `ResponseRestoreState` are
   unchanged. (BKRS-598)
+- `models.RetryPolicy` has a func field, `ShouldRetry`, so its values can no longer be compared
+  with `==` or used as map keys, and `reflect.DeepEqual` (so `assert.Equal`) reports two
+  policies with a non-nil `ShouldRetry` as different. The field is skipped by JSON and YAML
+  encoding, so an encoded policy is unchanged, and so are JSON logs of it. In text logs and in
+  `fmt` `%v` output, a policy now also shows `ShouldRetry`, as `<nil>` or a function address.
+  (BKRS-572)
+- The error of `asinfo.Client.StartBackup` and `asinfo.Client.StartRestore` after a failed
+  start whose status could not be read keeps the status error as text only: `errors.Is` and
+  `errors.As` match the start error alone, so the result code of the start is not mixed up with
+  the one of the status lookup. (BKRS-572)
 
 ### Removed
 

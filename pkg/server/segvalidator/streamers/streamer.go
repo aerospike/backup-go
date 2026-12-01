@@ -1188,15 +1188,6 @@ func (s *stats) countFailed(err error) {
 	s.countErr = err
 }
 
-// countError is why the count of the segments the backup holds failed, nil
-// while it did not.
-func (s *stats) countError() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.countErr
-}
-
 // queryManifestCount is how many query stream manifests a restore reads for one
 // namespace.
 type queryManifestCount struct {

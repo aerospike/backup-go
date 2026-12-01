@@ -169,8 +169,9 @@ func TestManifestSegment_ResolveTakesServerNames(t *testing.T) {
 			data: longElement + "/" + testDataDir, want: longElement + "/" + testDataDir + "/p0/" + name,
 		},
 		{
-			name: "full path under a path with a long element", give: testResolveBackupID + "/" + name,
-			prefix: longElement, want: longElement + "/" + testResolveBackupID + "/" + name,
+			name: "full path under a path with a long element", give: testDataDir + "/p0/" + name,
+			prefix: longElement, data: longElement + "/" + testDataDir,
+			want: longElement + "/" + testDataDir + "/p0/" + name,
 		},
 		{
 			name: "key longer than a storage takes", give: name,
@@ -333,7 +334,7 @@ func TestStreamSample_SegmentsAreDescribedByTheWholeManifest(t *testing.T) {
 
 			s := newTestStreamer(t, sc.store)
 
-			segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) })
+			segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, false, out, Handlers{}) })
 			require.Len(t, segments, 1)
 			assert.Equal(t, segmentPath, segments[0].Path)
 		})
@@ -363,7 +364,7 @@ func TestStreamer_OneRunAtATime(t *testing.T) {
 		Started:  func() { t.Error("Started called for a run that did not start") },
 		Finished: func(*Stats) { t.Error("Finished called for a run that did not start") },
 	}
-	require.ErrorIs(t, s.StreamSample(t.Context(), 1, second, refused), ErrRunning)
+	require.ErrorIs(t, s.StreamSample(t.Context(), 1, false, second, refused), ErrRunning)
 
 	_, open := <-second
 	assert.False(t, open, "out of the refused run left open")
@@ -391,7 +392,7 @@ func TestStreamer_OneRunAtATime(t *testing.T) {
 		Finished: func(stats *Stats) { atEnd = stats },
 	}
 
-	require.NoError(t, drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, handlers) }))
+	require.NoError(t, drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, false, out, handlers) }))
 	require.True(t, called, "Started not called for a run that started")
 	require.NotNil(t, atEnd, "Finished not called for a run that is over")
 	assert.True(t, atEnd.Named, "naming of the run over not reported")

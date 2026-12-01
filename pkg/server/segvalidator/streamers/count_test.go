@@ -78,7 +78,7 @@ func streamRun(ctx context.Context, s *Streamer, full bool, n int, out chan<- Se
 		return s.StreamAll(ctx, out, Handlers{})
 	}
 
-	return s.StreamSample(ctx, n, out, Handlers{})
+	return s.StreamSample(ctx, n, false, out, Handlers{})
 }
 
 // pollStats reads the stats of s until the function it returns is called.
@@ -268,7 +268,7 @@ func TestStreamSample_FailedCountDoesNotFailTheRun(t *testing.T) {
 	})
 
 	segments := collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 3, out, Handlers{})
+		return s.StreamSample(t.Context(), 3, false, out, Handlers{})
 	})
 
 	stats := s.Stats()
@@ -377,7 +377,7 @@ func TestStreamSample_ClosesOutBeforeTheCountIsDone(t *testing.T) {
 	out := make(chan Segment)
 	done := make(chan error, 1)
 
-	go func() { done <- s.StreamSample(t.Context(), 3, out, Handlers{}) }()
+	go func() { done <- s.StreamSample(t.Context(), 3, false, out, Handlers{}) }()
 
 	drainUntilClosed(t, out)
 
@@ -411,7 +411,7 @@ func TestStreamSample_CanceledWhileCounting(t *testing.T) {
 	out := make(chan Segment)
 	done := make(chan error, 1)
 
-	go func() { done <- s.StreamSample(ctx, 3, out, Handlers{}) }()
+	go func() { done <- s.StreamSample(ctx, 3, false, out, Handlers{}) }()
 
 	drainUntilClosed(t, out)
 	cancel()
@@ -622,7 +622,7 @@ func TestStreaming_RunsDoNotAddUp(t *testing.T) {
 
 	for range 2 {
 		segments := collect(t, func(out chan<- Segment) error {
-			return s.StreamSample(t.Context(), 2, out, Handlers{})
+			return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 		})
 
 		stats := s.Stats()
@@ -1001,7 +1001,7 @@ func TestStreamSample_DotDirectoryIsNotAPartition(t *testing.T) {
 	s := newTestStreamer(t, &s3Store{client: newFakeBucket(b.files), bucket: testBucket})
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out, Handlers{})
+		return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 	})
 
 	assert.EqualValues(t, partitions*perPart, s.Stats().SegmentsCounted, msgSegmentsCounted)
@@ -1095,12 +1095,12 @@ func TestStreaming_RunAfterAFailedCount(t *testing.T) {
 	})
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out, Handlers{})
+		return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 	})
 	require.Error(t, s.Stats().CountErr, msgCountErr)
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 2, out, Handlers{})
+		return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 	})
 
 	stats := s.Stats()

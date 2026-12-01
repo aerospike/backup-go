@@ -45,7 +45,11 @@ const goldenRatio = 0x9E37_79B9_7F4A_7C15
 // record, does not depend on the order the manifests are read in, and is the
 // same for the same seed. A stream whose manifests record no segment is
 // sampled from the segments its data directories list, so that a backup
-// missing its metadata is still checked rather than silently skipped.
+// missing its metadata is still checked rather than silently skipped. When
+// recordedOnly is set, such a stream is left out of the sample instead, and its
+// share is asked of the streams whose manifests record segments: a caller that
+// only checks segments against their manifests has nothing to check a segment
+// no manifest records against.
 //
 // The sample is spread over the namespaces and streams of the backup: every one
 // of them is asked for its share of n, and what one of them cannot give is
@@ -65,7 +69,9 @@ const goldenRatio = 0x9E37_79B9_7F4A_7C15
 // As in StreamAll, the commit record is read first and decides whether the
 // change stream is part of the backup, and what the run learns is handed to
 // handlers as it is learned. As StreamAll, it serves one run at a time.
-func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment, handlers Handlers) error {
+func (s *Streamer) StreamSample(ctx context.Context, n int, recordedOnly bool, out chan<- Segment,
+	handlers Handlers,
+) error {
 	runCtx, end, err := s.startRun(ctx, handlers)
 	if err != nil {
 		close(out)
@@ -74,11 +80,11 @@ func (s *Streamer) StreamSample(ctx context.Context, n int, out chan<- Segment, 
 	}
 	defer end()
 
-	return s.runErr(ctx, s.streamSample(runCtx, n, out))
+	return s.runErr(ctx, s.streamSample(runCtx, n, recordedOnly, out))
 }
 
 // streamSample is StreamSample once the run is started.
-func (s *Streamer) streamSample(ctx context.Context, n int, out chan<- Segment) error {
+func (s *Streamer) streamSample(ctx context.Context, n int, recordedOnly bool, out chan<- Segment) error {
 	closeOut := sync.OnceFunc(func() { close(out) })
 	defer closeOut()
 
@@ -140,7 +146,7 @@ func (s *Streamer) streamSample(ctx context.Context, n int, out chan<- Segment) 
 				return ctx.Err()
 			}
 
-			return s.sendSample(ctx, units, samples, n, out)
+			return s.sendSample(ctx, units, samples, n, recordedOnly, out)
 		})
 	})
 
@@ -150,9 +156,9 @@ func (s *Streamer) streamSample(ctx context.Context, n int, out chan<- Segment) 
 // sendSample sends n segments picked out of units to out, once samples hold
 // what the manifests of the units record.
 func (s *Streamer) sendSample(ctx context.Context, units []unit, samples []*unitSample, n int,
-	out chan<- Segment,
+	recordedOnly bool, out chan<- Segment,
 ) error {
-	picked, err := s.drawSample(ctx, units, samples, n)
+	picked, err := s.drawSample(ctx, units, samples, n, recordedOnly)
 	if err != nil {
 		return err
 	}
@@ -173,8 +179,12 @@ func (s *Streamer) sendSample(ctx context.Context, units []unit, samples []*unit
 //
 // The units whose manifests record a segment give the segments of the lowest
 // priority their samples hold, so what they can give is known upfront. The
-// others are sampled from their data directories, and give what those hold.
-func (s *Streamer) drawSample(ctx context.Context, units []unit, samples []*unitSample, n int) ([]Segment, error) {
+// others are sampled from their data directories, and give what those hold,
+// unless recordedOnly is set: they then give nothing, and their share is asked
+// of the units whose manifests record a segment.
+func (s *Streamer) drawSample(ctx context.Context, units []unit, samples []*unitSample, n int,
+	recordedOnly bool,
+) ([]Segment, error) {
 	planned := plan(units, n, s.options.seed)
 
 	given := make([]int, len(units))
@@ -186,6 +196,13 @@ func (s *Streamer) drawSample(ctx context.Context, units []unit, samples []*unit
 	for i := range units {
 		held := samples[i].len()
 		if held == 0 {
+			if recordedOnly {
+				short += planned[i]
+				s.logUnsampledData(ctx, &units[i], samples[i])
+
+				continue
+			}
+
 			fromData = append(fromData, i)
 
 			continue
@@ -244,6 +261,20 @@ func (s *Streamer) drawSample(ctx context.Context, units []unit, samples []*unit
 	}
 
 	return slices.Concat(picked...), nil
+}
+
+// logUnsampledData tells that a unit whose manifests record no segment is left
+// out of the sample, when it has manifests all the same.
+func (s *Streamer) logUnsampledData(ctx context.Context, u *unit, sample *unitSample) {
+	if sample.manifests.Load() == 0 {
+		return
+	}
+
+	s.logger.WarnContext(ctx, "no manifest of the stream records a segment, it is not sampled",
+		slog.String("namespace", u.namespace),
+		slog.String("stream", string(u.stream)),
+		slog.String("manifests", u.manifests()),
+	)
 }
 
 // refillFromData asks the units sampled from their data for short more

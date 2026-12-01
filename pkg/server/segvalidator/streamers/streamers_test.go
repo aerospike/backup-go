@@ -135,7 +135,7 @@ func (b *testBackup) changeNode(node string, segments int) {
 func streamRuns(ctx context.Context, sample int) map[string]func(*Streamer, chan<- Segment) error {
 	return map[string]func(*Streamer, chan<- Segment) error{
 		"sample": func(s *Streamer, out chan<- Segment) error {
-			return s.StreamSample(ctx, sample, out, Handlers{Issue: issuesOf(s).handle})
+			return s.StreamSample(ctx, sample, false, out, Handlers{Issue: issuesOf(s).handle})
 		},
 		"all": func(s *Streamer, out chan<- Segment) error {
 			return s.StreamAll(ctx, out, Handlers{Issue: issuesOf(s).handle})
@@ -406,8 +406,8 @@ func TestStreamAll_FindsEverySegmentTheManifestsName(t *testing.T) {
 	}
 }
 
-// looseBackup is a backup of one query stream partition whose manifest also
-// records segments segments sitting in data, the data directory itself, the
+// looseBackup is a backup of one query stream partition whose manifest, which
+// names no partition, also records segments segments sitting in data, the data directory itself, the
 // last of them recorded last.
 func looseBackup(t *testing.T, data string, segments int) *testBackup {
 	t.Helper()
@@ -428,7 +428,9 @@ func looseBackup(t *testing.T, data string, segments int) *testBackup {
 		recorded = append(recorded, testSegment{name: segPath, size: int64(len(body))})
 	}
 
-	b.put(b.manifestPath(0), testManifest(0, recorded))
+	// A manifest recording segments of the data directory itself names no
+	// partition: one that does may only record segments of that partition.
+	b.put(b.manifestPath(0), testManifest(-1, recorded))
 
 	return b
 }
@@ -804,7 +806,7 @@ func TestStreamSample_MalformedEntryOutsideTheSampleIsReported(t *testing.T) {
 			t.Parallel()
 
 			picked := collect(t, func(out chan<- Segment) error {
-				return newTestStreamer(t, tc.store).StreamSample(t.Context(), 1, out, Handlers{})
+				return newTestStreamer(t, tc.store).StreamSample(t.Context(), 1, false, out, Handlers{})
 			})
 			require.Len(t, picked, 1)
 
@@ -819,7 +821,7 @@ func TestStreamSample_MalformedEntryOutsideTheSampleIsReported(t *testing.T) {
 
 			s := newTestStreamer(t, storesOf(t, broken)[i].store)
 			collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 1, out, Handlers{Issue: issuesOf(s).handle})
+				return s.StreamSample(t.Context(), 1, false, out, Handlers{Issue: issuesOf(s).handle})
 			})
 
 			stats := s.Stats()
@@ -961,7 +963,7 @@ func TestStreamSample_SizeIsHonoured(t *testing.T) {
 				s := newTestStreamer(t, tc.store)
 
 				segments := collect(t, func(out chan<- Segment) error {
-					return s.StreamSample(t.Context(), n, out, Handlers{})
+					return s.StreamSample(t.Context(), n, false, out, Handlers{})
 				})
 
 				assert.Len(t, segments, n, "sample of %d", n)
@@ -990,7 +992,7 @@ func TestStreamSample_ComesFromTheManifests(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), sampleSize, out, Handlers{})
+				return s.StreamSample(t.Context(), sampleSize, false, out, Handlers{})
 			})
 
 			for _, seg := range segments {
@@ -1041,7 +1043,7 @@ func TestStreamSample_TinySampleGoesWhereTheDataIs(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 1, out, Handlers{})
+				return s.StreamSample(t.Context(), 1, false, out, Handlers{})
 			})
 
 			require.Len(t, segments, 1, "want one segment of the query stream")
@@ -1068,7 +1070,7 @@ func TestStreamSample_ChecksumIsCarriedWhateverTheDeclaredAlgorithm(t *testing.T
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out, Handlers{})
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 			})
 
 			for _, seg := range segments {
@@ -1091,7 +1093,7 @@ func TestStreamSample_CoversBothStreams(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 40, out, Handlers{})
+				return s.StreamSample(t.Context(), 40, false, out, Handlers{})
 			})
 
 			byStream := make(map[Stream]int)
@@ -1126,7 +1128,7 @@ func TestStreamSample_IsRepeatable(t *testing.T) {
 				s := newTestStreamer(t, tc.store, WithSeed(seed))
 
 				return paths(collect(t, func(out chan<- Segment) error {
-					return s.StreamSample(t.Context(), 20, out, Handlers{})
+					return s.StreamSample(t.Context(), 20, false, out, Handlers{})
 				}))
 			}
 
@@ -1150,7 +1152,7 @@ func TestStreamSample_SmallBackupIsSampledWhole(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), len(want)*4, out, Handlers{})
+				return s.StreamSample(t.Context(), len(want)*4, false, out, Handlers{})
 			})
 
 			require.Equal(t, want, unique(paths(segments)), "want every segment of the backup")
@@ -1168,7 +1170,7 @@ func TestStreamSample_NothingIsAskedFor(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 0, out, Handlers{})
+				return s.StreamSample(t.Context(), 0, false, out, Handlers{})
 			})
 
 			require.Empty(t, segments, "a sample of nothing streamed segments")
@@ -1248,7 +1250,7 @@ func TestStreamSample_BackupHoldingNothing(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 10_000, out, Handlers{})
+				return s.StreamSample(t.Context(), 10_000, false, out, Handlers{})
 			})
 
 			require.Empty(t, segments, "a backup holding nothing sampled segments")
@@ -1272,7 +1274,7 @@ func TestStreamSample_FallsBackToTheDataOfAStreamWithoutManifests(t *testing.T) 
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 9, out, Handlers{})
+				return s.StreamSample(t.Context(), 9, false, out, Handlers{})
 			})
 
 			require.Len(t, segments, 9, "sampled segments of a stream without manifests")
@@ -1302,7 +1304,7 @@ func TestStreamSample_UnusableManifestIsReported(t *testing.T) {
 			// A manifest that cannot be read is a finding, not a failure, and
 			// the segments below it are still checked.
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out, Handlers{Issue: issuesOf(s).handle})
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{Issue: issuesOf(s).handle})
 			})
 
 			require.Len(t, segments, 2, "sampled segments past an unusable manifest")
@@ -1375,7 +1377,7 @@ func TestStreamSample_ManifestNamingAMissingSegment(t *testing.T) {
 			// The listing no longer holds the segment, but the manifest still
 			// names it, which is the whole point of sampling from manifests.
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out, Handlers{})
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 			})
 
 			require.Contains(t, paths(segments), gone, "want the sample to name the missing segment")
@@ -1427,7 +1429,7 @@ func TestStreaming_StopsOnACanceledContext(t *testing.T) {
 			require.ErrorIs(t, s.StreamAll(ctx, out, Handlers{}), context.Canceled, "StreamAll()")
 
 			out = make(chan Segment, 1)
-			require.ErrorIs(t, s.StreamSample(ctx, 10, out, Handlers{}), context.Canceled, "StreamSample()")
+			require.ErrorIs(t, s.StreamSample(ctx, 10, false, out, Handlers{}), context.Canceled, "StreamSample()")
 		})
 	}
 }

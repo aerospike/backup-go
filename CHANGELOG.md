@@ -113,8 +113,10 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   record them, without reading a segment: `Total`, `BaseRound`, `IncrementalRound`,
   `Unclassified` and `ChangeStream` (the `num_records` of the manifest of every node a restore
   reads), for a sampled run too. `Partial` is set when the counts are short of what the backup
-  holds: a manifest is broken, records no count or one that a segment cannot hold, or a stream
-  holds segments no manifest records. `streamers.Stats.ManifestRecords` and
+  holds: a manifest is broken, records no count or one that a segment cannot hold, a stream
+  holds segments no manifest records, or the segments of a stream whose manifests record none
+  were not counted because the storage refused to list another stream.
+  `streamers.Stats.ManifestRecords` and
   `ManifestRecordsPartial` report the same from the streamer. `ValidationReport.SegmentsParsed`
   tells whether the segments were parsed, and `SkippedSegments` counts the segments not
   checked. (BKRS-573)
@@ -266,6 +268,12 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   fails with `streamers.ErrRunning`, and so does a `SegValidator.Validate` called while another
   goes on, which leaves the progress of that one alone. `streamers.Stats.ManifestIssues` is now
   the count that was `ManifestsFailed`. (BKRS-573)
+- `streamers.Streamer.StreamSample` takes `recordedOnly`. When it is set, a stream whose
+  manifests record no segment is left out of the sample and its share is taken from the
+  streams whose manifests do, instead of being sampled from its data directories. A
+  `pkg/server/segvalidator` run without `WithParseSegments(true)` sets it, as it skips a
+  segment no manifest records: before, such a run could check fewer segments than asked for,
+  for example 7 out of 10, although the manifests recorded enough. (BKRS-573)
 
 ### Removed
 
@@ -318,7 +326,8 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   not fail the run: `TotalSegments` is then `models.UnknownTotalSegments` and a warning is
   logged. (BKRS-573)
 - `io/storage/common.RetryableReader` created without a logger panicked when it failed to reopen
-  a stream it was retrying. It now retries it as one with a logger does. (BKRS-573)
+  a stream it was retrying. A nil logger now discards what the reader logs, and the reader
+  retries the stream as one with a logger does. (BKRS-573)
 - `pkg/server/segvalidator` took the `partition_id` of a manifest at its word, and a manifest
   naming its partition as a path, or a segment named `.` or `..`, could make it download an
   object outside the backup from S3. Such a manifest is now reported as unusable: a number has
@@ -327,8 +336,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   segment of another backup, or any object of the storage, in place of one of its own. So is a
   manifest naming a segment no storage holds: a name with a control character, an element
   longer than 255 bytes, or a key longer than 1024 bytes, which was reported as a broken
-  segment. A `partition_id` written as null is one the manifest does not name. A path given
-  with `streamers.WithPath` holding a control character or longer than 1024 bytes fails with
+  segment. So is a manifest naming a segment by a path outside the data directory of its
+  stream or, when the manifest names its partition, outside the directory of that partition:
+  a restore of the partition would load the records of another one, and the run passed it. A
+  `partition_id` written as null is one the manifest does not name. A path given with
+  `streamers.WithPath` holding a control character or longer than 1024 bytes fails with
   `ErrInvalidConfig`. (BKRS-573)
 - A sampled `streamers.Streamer.StreamSample` run could send fewer segments than asked for
   although the backup held enough: a partition or a stream recording fewer segments than its

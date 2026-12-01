@@ -15,7 +15,9 @@
 package streamers
 
 import (
+	"fmt"
 	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -168,7 +170,7 @@ func TestStreamSample_SampleSize(t *testing.T) {
 					s := newTestStreamer(t, tc.store)
 
 					segments := collect(t, func(out chan<- Segment) error {
-						return s.StreamSample(t.Context(), tt.n, out, Handlers{})
+						return s.StreamSample(t.Context(), tt.n, false, out, Handlers{})
 					})
 
 					got := paths(segments)
@@ -193,14 +195,18 @@ func TestStreamSample_SegmentRecordedTwice(t *testing.T) {
 
 	b := newTestBackupTree(t, 2, segments, 0, 0)
 
-	// The manifest of the second partition records the segments of the
-	// first one too.
-	recorded := make([]testSegment, 0, len(b.recorded))
+	// A second manifest of the first partition records its segments too.
+	first := path.Dir(b.manifestPath(0)) + "/"
+	recorded := make([]testSegment, 0, segments)
+
 	for _, p := range b.recorded {
-		recorded = append(recorded, testSegment{name: p, size: int64(len(b.files[p]))})
+		if strings.Contains(p, "/"+partitionDirPrefix+"0/") {
+			recorded = append(recorded, testSegment{name: p, size: int64(len(b.files[p]))})
+		}
 	}
 
-	b.put(b.manifestPath(1), testManifest(1, recorded))
+	require.Len(t, recorded, segments)
+	b.put(first+fmt.Sprintf(testManifestName, 0, 1), testManifest(0, recorded))
 
 	for _, tc := range storesOf(t, b) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -209,7 +215,7 @@ func TestStreamSample_SegmentRecordedTwice(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			got := paths(collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 100, out, Handlers{})
+				return s.StreamSample(t.Context(), 100, false, out, Handlers{})
 			}))
 
 			assert.Len(t, uniqueStrings(got), len(got), "sample holds a segment twice: %v", got)
@@ -249,7 +255,7 @@ func TestStreamSample_ReadsEveryManifestOnce(t *testing.T) {
 					s := newTestStreamer(t, tc.store, WithConcurrency(4))
 
 					collect(t, func(out chan<- Segment) error {
-						return s.StreamSample(t.Context(), tt.n, out, Handlers{})
+						return s.StreamSample(t.Context(), tt.n, false, out, Handlers{})
 					})
 
 					stats := s.Stats()
@@ -317,7 +323,7 @@ func TestStreamSample_SameSeedSameSample(t *testing.T) {
 				s := newTestStreamer(t, tc.store, WithSeed(seed), WithConcurrency(concurrency))
 
 				segments := collect(t, func(out chan<- Segment) error {
-					return s.StreamSample(t.Context(), n, out, Handlers{})
+					return s.StreamSample(t.Context(), n, false, out, Handlers{})
 				})
 
 				got := paths(segments)
@@ -392,4 +398,53 @@ func uniqueStrings(s []string) map[string]struct{} {
 	}
 
 	return unique
+}
+
+// A sample of the segments the manifests record only leaves a stream whose
+// manifests record no segment out, and asks its share of the streams whose
+// manifests do; otherwise such a stream is sampled from its data.
+func TestStreamSample_RecordedOnly(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sampleSize = 10
+		node       = "BB951D8A16DC700"
+	)
+
+	b := newTestBackupTree(t, 3, 10, 1, 30)
+	b.remove(path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), node, manifestDir, testNodeManifest))
+
+	tests := []struct {
+		name           string
+		recordedOnly   bool
+		wantUnrecorded bool
+	}{
+		{name: "data sampled", wantUnrecorded: true},
+		{name: "recorded only", recordedOnly: true},
+	}
+
+	for _, tt := range tests {
+		for _, tc := range storesOf(t, b) {
+			t.Run(tt.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				s := newTestStreamer(t, tc.store)
+
+				segments := collect(t, func(out chan<- Segment) error {
+					return s.StreamSample(t.Context(), sampleSize, tt.recordedOnly, out, Handlers{})
+				})
+
+				var unrecorded int
+
+				for _, seg := range segments {
+					if seg.Manifest == "" {
+						unrecorded++
+					}
+				}
+
+				assert.Len(t, segments, sampleSize, msgSampleSize, paths(segments))
+				assert.Equal(t, tt.wantUnrecorded, unrecorded > 0, "segments no manifest records: %d", unrecorded)
+			})
+		}
+	}
 }

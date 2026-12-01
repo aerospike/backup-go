@@ -147,12 +147,13 @@ func (s *Streamer) countUnitRecords(ctx context.Context, u *unit, uc *unitCount,
 
 // checkUncountedData marks the records short when a unit whose manifests record
 // no segment holds segments all the same, as a run over every segment does when
-// it falls back to the data directories of the unit. When the count of the
-// segments failed on the unit, which is the storage failing to list it, what
-// the unit holds is unknown, and the backup cannot be read: that is the error
-// returned, which ends the run.
+// it falls back to the data directories of the unit. When the storage failed to
+// list the unit itself, what the unit holds is unknown, and the backup cannot be
+// read: that is the error returned, which ends the run. When the count gave up
+// on the unit for another unit failing, what it holds is unknown too, but the
+// storage did not refuse it: the records are marked short of what it may hold.
 func (s *Streamer) checkUncountedData(ctx context.Context, u *unit, uc *unitCount) error {
-	segments, ok, err := uc.total(ctx)
+	segments, ok, listErr, err := uc.total(ctx)
 	if err != nil {
 		return err
 	}
@@ -162,12 +163,13 @@ func (s *Streamer) checkUncountedData(ctx context.Context, u *unit, uc *unitCoun
 			return err
 		}
 
-		countErr := s.stats.countError()
-		if countErr == nil {
-			countErr = ErrNotCounted
+		if listErr == nil {
+			s.stats.recordsPartial.Store(true)
+
+			return nil
 		}
 
-		return fmt.Errorf("failed to count the segments of %s: %w", u.data(), storageErr(countErr))
+		return fmt.Errorf("failed to count the segments of %s: %w", u.data(), storageErr(listErr))
 	}
 
 	if segments > 0 {

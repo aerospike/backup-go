@@ -329,6 +329,27 @@ func TestSegValidator_DefaultRunOnDisk(t *testing.T) {
 			wantChecked: segments - perPart,
 			wantSkipped: perPart,
 		},
+		{
+			// A restore of the partition would load the records of another
+			// one, so the manifest is refused and its own segments are left
+			// unnamed.
+			name: "manifest naming a segment of another partition",
+			giveBreak: func(t *testing.T, b *diskBackup) {
+				t.Helper()
+
+				payload := decodeSegmentHex(t, fixtureSegmentHex)
+				other := path.Join(diskBackupID, "ns", diskNamespace, "query-stream", diskDataDir,
+					fmt.Sprintf(diskPartitionDir, 1), filepath.Base(b.segments[1][0]))
+				body := fmt.Sprintf(`{"backup_id":%q,"namespace":%q,"partition_id":0,"num_incr_records":0,`+
+					`"segments":[{"segment_name":%q,"size":%d,"checksum":%q,"record_count":1}]}`,
+					diskBackupID, diskNamespace, other, len(payload), fixtureSegmentCRC32C)
+				require.NoError(t, os.WriteFile(b.manifest(0), []byte(body), 0o600))
+			},
+			wantKind:    models.IssueKindManifest,
+			wantErr:     streamers.ErrManifestUnusable,
+			wantChecked: segments - perPart,
+			wantSkipped: perPart,
+		},
 	}
 
 	for _, tt := range tests {
@@ -442,4 +463,58 @@ func TestSegValidator_OneValidateAtATime(t *testing.T) {
 
 	close(gate)
 	require.NoError(t, <-done)
+}
+
+// A sampled run that does not parse its segments, which skips a segment no
+// manifest records, draws its sample from the segments the manifests record
+// alone, so it checks as many segments as asked even when a stream holds
+// segments no manifest records. One that parses checks those segments too.
+func TestSegValidator_SampleWithoutParsingChecksRecordedSegments(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sampleSize = 10
+		node       = "BB951D8A16DC700"
+		unrecorded = 30
+	)
+
+	tests := []struct {
+		name  string
+		parse bool
+	}{
+		{name: "without parsing"},
+		{name: "with parsing", parse: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := writeDiskBackup(t, 3, 10)
+
+			// A change stream node whose data no manifest records.
+			data := filepath.Join(b.root, diskBackupID, "ns", diskNamespace, "change-stream", node, diskDataDir)
+			require.NoError(t, os.MkdirAll(data, 0o750))
+
+			payload := decodeSegmentHex(t, fixtureSegmentHex)
+			for i := range unrecorded {
+				name := fmt.Sprintf("0-%010d-%s.seg", i, node[:6])
+				require.NoError(t, os.WriteFile(filepath.Join(data, name), payload, 0o600))
+			}
+
+			streamer, err := streamers.NewLocal(b.root, diskBackupID, streamers.WithSeed(1))
+			require.NoError(t, err)
+
+			var buf bytes.Buffer
+
+			v, err := NewSegValidator(streamer, &buf, WithParseSegments(tt.parse))
+			require.NoError(t, err)
+
+			report, err := v.Validate(t.Context(), sampleSize)
+			require.NoError(t, err)
+
+			assert.Equal(t, int64(sampleSize), report.CheckedSegments, msgCheckedSegments)
+			assert.Zero(t, report.SkippedSegments, msgSkippedSegments)
+		})
+	}
 }

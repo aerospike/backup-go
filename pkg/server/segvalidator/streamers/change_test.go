@@ -218,7 +218,7 @@ func TestStreamSample_ChangeStreamIsSampledFromTheNewestManifest(t *testing.T) {
 
 			s := newTestStreamer(t, tc.store)
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 10, out, Handlers{})
+				return s.StreamSample(t.Context(), 10, false, out, Handlers{})
 			})
 
 			assert.Equal(t, newest, paths(segments))
@@ -326,7 +326,7 @@ func TestStreamSample_ChangeManifestListingIsNotBounded(t *testing.T) {
 	writeBackup(t, root, b)
 	s := newTestStreamer(t, &localStore{root: root}, WithScanLimit(1))
 
-	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out, Handlers{}) })
+	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, false, out, Handlers{}) })
 
 	assert.Equal(t, newest, paths(segments))
 

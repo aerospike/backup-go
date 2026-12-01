@@ -360,7 +360,7 @@ func TestStreaming_ChangeManifestsAreHandedOver(t *testing.T) {
 
 						collect(t, func(out chan<- Segment) error {
 							if sample {
-								return s.StreamSample(t.Context(), segmentsPerNode+1, out, handlers)
+								return s.StreamSample(t.Context(), segmentsPerNode+1, false, out, handlers)
 							}
 
 							return s.StreamAll(t.Context(), out, handlers)
@@ -455,7 +455,7 @@ func TestStreamSample_StorageFailureFailsTheRun(t *testing.T) {
 		st.failOpen = failingOn(path.Base(b.manifestPath(2)))
 	})
 
-	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) })
+	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, false, out, Handlers{}) })
 	require.ErrorIs(t, err, errStorage)
 }
 
@@ -477,7 +477,9 @@ func TestCountManifestRecords_Canceled(t *testing.T) {
 
 // A unit whose manifests record no segment may hold segments no manifest
 // counts. When the count of its segments failed on it, what it holds is not
-// known: the storage failed to list it, and the count fails with that.
+// known: the storage failed to list it, and the count fails with that. When the
+// count gave up on it for a listing of another unit failing, what it holds is
+// not known either, but the storage did not refuse it: the records are short.
 func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 	t.Parallel()
 
@@ -488,12 +490,26 @@ func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 		name string
 		// giveCounts are the counts of the units, over before the records
 		// are counted, as they are in a run.
-		giveCounts func(units []unit) []*unitCount
-		wantErr    error
+		giveCounts  func(units []unit) []*unitCount
+		wantErr     error
+		wantPartial bool
 	}{
 		{name: "counted, holds nothing", giveCounts: countedUnits},
 		{
-			name: "count gave up",
+			name: "listing of the unit failed",
+			giveCounts: func(units []unit) []*unitCount {
+				counts := newUnitCounts(units, false)
+				for _, uc := range counts {
+					uc.fail(errStorage)
+					uc.giveUp()
+				}
+
+				return counts
+			},
+			wantErr: errclass.ErrStorage,
+		},
+		{
+			name: "count gave up for another unit failing",
 			giveCounts: func(units []unit) []*unitCount {
 				counts := newUnitCounts(units, false)
 				for _, uc := range counts {
@@ -502,7 +518,7 @@ func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 
 				return counts
 			},
-			wantErr: errclass.ErrStorage,
+			wantPartial: true,
 		},
 	}
 
@@ -518,12 +534,13 @@ func TestCountManifestRecords_UncountedUnit(t *testing.T) {
 			err = s.countManifestRecords(t.Context(), units, tt.giveCounts(units), nil)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
+				require.ErrorIs(t, err, errStorage)
 
 				return
 			}
 
 			require.NoError(t, err)
-			assert.False(t, s.Stats().ManifestRecordsPartial, msgManifestRecords)
+			assert.Equal(t, tt.wantPartial, s.Stats().ManifestRecordsPartial, msgManifestRecords)
 		})
 	}
 }
@@ -542,7 +559,7 @@ func TestStreamSample_CountFailureOnAStreamWithoutRecordedSegmentsFailsTheRun(t 
 		st.failFiles = failingOn(path.Join(string(ChangeStream), testNode, dataDir))
 	})
 
-	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, out, Handlers{}) })
+	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 1, false, out, Handlers{}) })
 	require.ErrorIs(t, err, errclass.ErrStorage)
 	require.ErrorIs(t, err, errStorage)
 }

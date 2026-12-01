@@ -346,7 +346,7 @@ func TestStreaming_ShapeOfTheBackupCannotBeListed(t *testing.T) {
 							return s.StreamAll(t.Context(), out, Handlers{})
 						}
 
-						return s.StreamSample(t.Context(), 4, out, Handlers{})
+						return s.StreamSample(t.Context(), 4, false, out, Handlers{})
 					})
 
 					require.ErrorIs(t, err, errStorage, "want the storage failure")
@@ -378,7 +378,7 @@ func TestStreamSample_ListingTheManifestsFails(t *testing.T) {
 		st.failFiles = failingOn(manifestDir)
 	})
 
-	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 4, out, Handlers{}) })
+	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 4, false, out, Handlers{}) })
 	require.ErrorIs(t, err, errStorage, "want the storage failure")
 }
 
@@ -402,7 +402,7 @@ func TestStreaming_DownloadingAManifestFails(t *testing.T) {
 					return s.StreamAll(t.Context(), out, Handlers{})
 				}
 
-				return s.StreamSample(t.Context(), 4, out, Handlers{})
+				return s.StreamSample(t.Context(), 4, false, out, Handlers{})
 			})
 
 			require.ErrorIs(t, err, errStorage, "want the storage failure")
@@ -433,7 +433,7 @@ func TestStreaming_ListingAPartitionOfAStreamWithoutManifestsFails(t *testing.T)
 					return s.StreamAll(t.Context(), out, Handlers{})
 				}
 
-				return s.StreamSample(t.Context(), 4, out, Handlers{})
+				return s.StreamSample(t.Context(), 4, false, out, Handlers{})
 			})
 
 			require.ErrorIs(t, err, errStorage, "want the storage failure")
@@ -550,7 +550,7 @@ func TestStreaming_StrayFilesAreNotStreamed(t *testing.T) {
 							return s.StreamAll(t.Context(), out, Handlers{})
 						}
 
-						return s.StreamSample(t.Context(), 8, out, Handlers{})
+						return s.StreamSample(t.Context(), 8, false, out, Handlers{})
 					})
 
 					for _, seg := range segments {
@@ -592,7 +592,7 @@ func TestStreamSample_StrayFilesOfAStreamWithoutManifests(t *testing.T) {
 							return s.StreamAll(t.Context(), out, Handlers{})
 						}
 
-						return s.StreamSample(t.Context(), 8, out, Handlers{})
+						return s.StreamSample(t.Context(), 8, false, out, Handlers{})
 					})
 
 					require.NotEmpty(t, segments, "want the segments of the data directories")
@@ -621,7 +621,7 @@ func TestStreamSample_ScanLimitDoesNotBoundTheManifests(t *testing.T) {
 			s := newTestStreamer(t, tc.store, WithScanLimit(1))
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 4, out, Handlers{})
+				return s.StreamSample(t.Context(), 4, false, out, Handlers{})
 			})
 
 			assert.Len(t, segments, 4, "StreamSample() want the whole sample")
@@ -651,7 +651,7 @@ func TestStreamSample_ScanLimitBoundsAStreamWithoutManifests(t *testing.T) {
 			s := newTestStreamer(t, tc.store, WithScanLimit(2))
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 4, out, Handlers{})
+				return s.StreamSample(t.Context(), 4, false, out, Handlers{})
 			})
 
 			require.NotEmpty(t, segments, "StreamSample() want a sample of what it scanned")

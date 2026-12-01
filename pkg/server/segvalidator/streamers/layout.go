@@ -548,7 +548,10 @@ func (m manifestSegment) check() error {
 // under, prefix, the backup id included: the server leaves its own path out of
 // what it records. Such a path has to start with backupID, so a manifest
 // cannot point at a segment of another backup or at any other object of the
-// storage. A name without a slash is taken to be a file name in the data
+// storage. It also has to lead into the data directory, data, and into the
+// directory of the partition the manifest belongs to when the manifest names
+// one, so a manifest cannot point at a segment of another partition or of
+// another stream. A name without a slash is taken to be a file name in the data
 // directory of the partition the manifest belongs to, so that a manifest
 // written the short way is still usable.
 func (m manifestSegment) resolve(prefix, backupID, data, partition string) (string, error) {
@@ -577,6 +580,15 @@ func (m manifestSegment) resolve(prefix, backupID, data, partition string) (stri
 		}
 
 		resolved = path.Join(prefix, named)
+
+		// A restore of the partition the manifest belongs to loads what the
+		// manifest records, so a segment of another partition, or of another
+		// stream, would restore records the partition does not hold.
+		home := path.Join(data, partition)
+		if !strings.HasPrefix(resolved, home+"/") {
+			return "", fmt.Errorf("%w: segment %q is not in %q",
+				ErrManifestUnusable, name, home)
+		}
 	default:
 		named = path.Join(partition, name)
 		resolved = path.Join(data, named)

@@ -179,7 +179,7 @@ func TestStreamSample_EmptyNamespacesAreDetermined(t *testing.T) {
 	s := newTestStreamer(t, &localStore{root: dir})
 
 	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 10, out, Handlers{Issue: issuesOf(s).handle})
+		return s.StreamSample(t.Context(), 10, false, out, Handlers{Issue: issuesOf(s).handle})
 	})
 
 	stats := s.Stats()

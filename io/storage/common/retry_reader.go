@@ -51,14 +51,17 @@ type RetryableReader struct {
 	closed atomic.Bool
 }
 
-// NewRetryableReader returns a new retryable reader.
+// NewRetryableReader returns a new retryable reader. A nil logger discards
+// what the reader logs.
 func NewRetryableReader(
 	ctx context.Context,
 	rangeReader rangeReader,
 	retryPolicy *models.RetryPolicy,
 	logger *slog.Logger,
 ) (*RetryableReader, error) {
-	if logger != nil {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	} else {
 		logger = logger.With(
 			slog.String("fileinfo", rangeReader.GetInfo()),
 		)
@@ -83,11 +86,9 @@ func NewRetryableReader(
 		return nil, fmt.Errorf("failed to open initial object stream: %w", err)
 	}
 
-	if logger != nil {
-		logger.Debug("created retryable reader",
-			slog.Any("retryPolicy", retryPolicy),
-		)
-	}
+	logger.Debug("created retryable reader",
+		slog.Any("retryPolicy", retryPolicy),
+	)
 
 	return r, nil
 }
@@ -99,11 +100,9 @@ func (r *RetryableReader) openStream() error {
 	}
 
 	if r.offset > 0 {
-		if r.logger != nil {
-			r.logger.Debug("start reading from",
-				slog.Int64("offset", r.offset),
-			)
-		}
+		r.logger.Debug("start reading from",
+			slog.Int64("offset", r.offset),
+		)
 	}
 	// Count = 0 means read to the end of the file.
 	fReader, err := r.rangeReader.OpenRange(r.ctx, r.offset, 0)
@@ -122,7 +121,7 @@ func (r *RetryableReader) setReader(body io.ReadCloser) {
 	if r.reader != nil {
 		err := r.reader.Close()
 		// Log error, as it is not critical, doesn't interrupt the process.
-		if err != nil && r.logger != nil {
+		if err != nil {
 			r.logger.Error("failed to close previous stream",
 				slog.Any("error", err),
 			)
@@ -164,22 +163,18 @@ func (r *RetryableReader) Read(p []byte) (int, error) {
 		}
 
 		// Do not log EOF errors.
-		if r.logger != nil {
-			r.logger.Debug("retryable reader got error",
-				slog.Any("error", readErr),
-			)
-		}
+		r.logger.Debug("retryable reader got error",
+			slog.Any("error", readErr),
+		)
 
 		if isRetryableError(readErr) {
-			if r.logger != nil {
-				r.logger.Warn("retry read",
-					slog.Any("error", readErr),
-				)
-			}
+			r.logger.Warn("retry read",
+				slog.Any("error", readErr),
+			)
 
 			// Open a new stream.
 			// Attention: we only log streamErr, as retry will work anyway.
-			if streamErr := r.openStream(); streamErr != nil && r.logger != nil {
+			if streamErr := r.openStream(); streamErr != nil {
 				r.logger.Warn("failed to reopen stream",
 					slog.Any("error", streamErr),
 				)

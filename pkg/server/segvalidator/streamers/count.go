@@ -84,6 +84,10 @@ type unitCount struct {
 	// through the unit.
 	closed bool
 	gaveUp bool
+	// listErr is the first failure of a listing of the unit itself, as
+	// opposed to the count giving up on the unit for a listing of another
+	// unit failing.
+	listErr error
 }
 
 // newUnitCounts prepares the count of units, keeping the segments of every
@@ -155,6 +159,17 @@ func (uc *unitCount) add(segments int64, byDir map[string]dirSegments) {
 	}
 }
 
+// fail records that a listing of the unit failed with err. The count gives up
+// on the unit once it is over.
+func (uc *unitCount) fail(err error) {
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+
+	if uc.listErr == nil {
+		uc.listErr = err
+	}
+}
+
 // giveUp marks the unit as one the count did not get through. A unit counted
 // in full keeps its count.
 func (uc *unitCount) giveUp() {
@@ -186,22 +201,23 @@ func (uc *unitCount) wait(ctx context.Context) (byDir map[string]dirSegments, ok
 
 // total waits for the unit to be counted and returns the number of segments it
 // holds. ok is false when the count gave up on the unit, which leaves the
-// number unknown.
-func (uc *unitCount) total(ctx context.Context) (segments int64, ok bool, err error) {
+// number unknown; listErr is then the failure of the listing of the unit
+// itself, or nil when the count gave up on it for another unit failing.
+func (uc *unitCount) total(ctx context.Context) (segments int64, ok bool, listErr, err error) {
 	select {
 	case <-uc.done:
 	case <-ctx.Done():
-		return 0, false, ctx.Err()
+		return 0, false, nil, ctx.Err()
 	}
 
 	uc.mu.Lock()
 	defer uc.mu.Unlock()
 
 	if uc.gaveUp {
-		return 0, false, nil
+		return 0, false, uc.listErr, nil
 	}
 
-	return uc.segments + uc.loose, true, nil
+	return uc.segments + uc.loose, true, nil, nil
 }
 
 // release lets go of the segments of each directory once the unit is named.
@@ -405,7 +421,10 @@ listing:
 func (s *Streamer) countPartition(ctx context.Context, u *unit, uc *unitCount, partition string) error {
 	segments, byDir, err := s.segmentsByDir(ctx, u, partition, uc.keep)
 	if err != nil {
-		return fmt.Errorf("failed to count segments of %s: %w", u.partition(partition), err)
+		err = fmt.Errorf("failed to count segments of %s: %w", u.partition(partition), err)
+		uc.fail(err)
+
+		return err
 	}
 
 	uc.add(segments, byDir)

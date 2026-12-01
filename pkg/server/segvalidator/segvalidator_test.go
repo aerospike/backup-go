@@ -247,7 +247,7 @@ func (s *stubStreamer) StreamAll(
 }
 
 func (s *stubStreamer) StreamSample(
-	ctx context.Context, n int, out chan<- streamers.Segment, handlers streamers.Handlers,
+	ctx context.Context, n int, _ bool, out chan<- streamers.Segment, handlers streamers.Handlers,
 ) error {
 	return s.run(ctx, min(n, s.segments), false, out, handlers)
 }

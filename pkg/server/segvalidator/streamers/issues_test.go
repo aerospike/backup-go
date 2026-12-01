@@ -188,7 +188,7 @@ func TestStreamSample_HandlerFailureStopsTheRun(t *testing.T) {
 		return errHandler
 	}}
 
-	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 8, out, handlers) })
+	err := drain(func(out chan<- Segment) error { return s.StreamSample(t.Context(), 8, false, out, handlers) })
 	require.ErrorIs(t, err, errHandler)
 	assert.EqualValues(t, 1, calls.Load(), msgHandedOverAfterFailure)
 }
@@ -247,7 +247,7 @@ func TestStreamSample_EveryBrokenManifestIsReportedOnce(t *testing.T) {
 					issues := &issueLog{}
 
 					collect(t, func(out chan<- Segment) error {
-						return s.StreamSample(t.Context(), tt.giveSample, out, Handlers{Issue: issues.handle})
+						return s.StreamSample(t.Context(), tt.giveSample, false, out, Handlers{Issue: issues.handle})
 					})
 
 					reported := make([]string, 0, len(broken))

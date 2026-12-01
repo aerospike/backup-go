@@ -111,8 +111,10 @@ type Streamer interface {
 	// Progress take from then on, as another run may clear Stats.
 	StreamAll(ctx context.Context, out chan<- streamers.Segment, handlers streamers.Handlers) error
 	// StreamSample sends n segments picked at random to out and closes it,
-	// handing what it learns to handlers as StreamAll does.
-	StreamSample(ctx context.Context, n int, out chan<- streamers.Segment, handlers streamers.Handlers) error
+	// handing what it learns to handlers as StreamAll does. When recordedOnly
+	// is set, it picks only segments a manifest records.
+	StreamSample(ctx context.Context, n int, recordedOnly bool, out chan<- streamers.Segment,
+		handlers streamers.Handlers) error
 	// OpenSegment downloads the payload of one segment.
 	OpenSegment(ctx context.Context, seg *streamers.Segment) (io.ReadCloser, error)
 	// Stats is what the streamer learned about the backup on its way. It is
@@ -337,7 +339,9 @@ func (v *SegValidator) runChecks(ctx context.Context, run *runProgress) error {
 			return v.streamer.StreamAll(gctx, segments, handlers)
 		}
 
-		return v.streamer.StreamSample(gctx, run.sampleSize, segments, handlers)
+		// Without parsing, a segment no manifest records is skipped, so the
+		// sample is drawn from the segments the manifests record alone.
+		return v.streamer.StreamSample(gctx, run.sampleSize, !v.parseSegments, segments, handlers)
 	})
 
 	// The checkers are waited for apart from the streamer, so that a run whose

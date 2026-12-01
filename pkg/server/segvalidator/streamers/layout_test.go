@@ -263,6 +263,28 @@ func TestManifestSegment_Resolve(t *testing.T) {
 		{name: "outside any backup", recorded: "other-team/private/blob", data: data, wantErr: true},
 		{name: "the backup itself", recorded: testBackupID + "/", data: data, wantErr: true},
 		{name: "back into the backup", recorded: "x/../" + data + "/p7/s0.seg", data: data, want: data + "/p7/s0.seg"},
+		{
+			name:      "path in the partition of the manifest",
+			recorded:  data + "/p7/s0.seg",
+			data:      data,
+			partition: "p7",
+			want:      data + "/p7/s0.seg",
+		},
+		{name: "path in another partition", recorded: data + "/p8/s0.seg", data: data, partition: "p7", wantErr: true},
+		{
+			name: "path in a partition whose name starts with the one of the manifest", recorded: data + "/p70/s0.seg",
+			data: data, partition: "p7", wantErr: true,
+		},
+		{name: "path in the data directory itself", recorded: data + "/s0.seg", data: data, partition: "p7", wantErr: true},
+		{name: "path to the partition directory", recorded: data + "/p7", data: data, partition: "p7", wantErr: true},
+		{
+			name: "path in another stream", recorded: testBackupID + "/ns/source-ns1/change-stream/data/s0.seg",
+			data: data, wantErr: true,
+		},
+		{
+			name: "path in the backup outside the data directory", recorded: testBackupID + "/ns/source-ns1/s0.seg",
+			data: data, wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

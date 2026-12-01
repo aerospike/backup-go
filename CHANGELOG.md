@@ -84,6 +84,9 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `streamers.RoundUnknown`, told from the `num_incr_records` of its manifest.
   `models.ManifestReport.UnrecordedRecords` counts the records of the segments no manifest
   names, which a restore does not apply. (BKRS-569)
+- `ResponseRestoreState.GenerationSkipped` reports `generation_skipped` of a fuzzy restore: the
+  records of `Filtered` left as they are because the live record's generation is not lower than
+  the backup copy's. Merged across the nodes, it is summed. (BKRS-609)
 - `pkg/server/segvalidator.SegValidator.Progress` reports how far a validation run is, as a
   `models.ValidationProgress` safe to read from another goroutine while `Validate` runs: the
   segments checked out of the segments to check, the directories counted out of the directories

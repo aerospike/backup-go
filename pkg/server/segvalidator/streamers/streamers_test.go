@@ -48,6 +48,9 @@ const (
 	// testManifestName formats the name the server gives the manifest of a
 	// query stream partition, {pid}-{regime}-{timestamp}-{uuid}.json.
 	testManifestName = "%d-7-0000181197010-%06x.json"
+	// testExtraSegment is the name of a segment a test adds that no manifest
+	// names.
+	testExtraSegment = "extra.seg"
 
 	// msgSegment names the segment a failed check is about.
 	msgSegment = "segment %q"
@@ -91,8 +94,8 @@ func (b *testBackup) remove(storagePath string) {
 
 // queryPartition writes one partition of the query stream: its segments and the
 // manifest recording them.
-func (b *testBackup) queryPartition(namespace string, partition, segments int) {
-	root := path.Join(b.id, namespacesDir, namespace, string(QueryStream))
+func (b *testBackup) queryPartition(partition, segments int) {
+	root := path.Join(b.id, namespacesDir, testNS, string(QueryStream))
 	recorded := make([]testSegment, 0, segments)
 
 	for i := range segments {
@@ -106,13 +109,13 @@ func (b *testBackup) queryPartition(namespace string, partition, segments int) {
 	}
 
 	b.put(path.Join(root, manifestDir, fmt.Sprintf(testManifestName, partition, partition)),
-		testManifest(namespace, partition, recorded))
+		testManifest(partition, recorded))
 }
 
 // changeNode writes one node of the change stream, whose segments sit in its
 // data directory instead of being grouped by partition.
-func (b *testBackup) changeNode(namespace, node string, segments int) {
-	root := path.Join(b.id, namespacesDir, namespace, string(ChangeStream), node)
+func (b *testBackup) changeNode(node string, segments int) {
+	root := path.Join(b.id, namespacesDir, testNS, string(ChangeStream), node)
 	recorded := make([]testSegment, 0, segments)
 
 	for i := range segments {
@@ -124,7 +127,7 @@ func (b *testBackup) changeNode(namespace, node string, segments int) {
 		recorded = append(recorded, testSegment{name: segPath, size: int64(len(body))})
 	}
 
-	b.put(path.Join(root, manifestDir, "0-0000181275309.json"), testManifest(namespace, -1, recorded))
+	b.put(path.Join(root, manifestDir, testNodeManifest), testManifest(-1, recorded))
 }
 
 // streamRuns are the two ways a backup is read, keyed by the name of the
@@ -132,10 +135,10 @@ func (b *testBackup) changeNode(namespace, node string, segments int) {
 func streamRuns(ctx context.Context, sample int) map[string]func(*Streamer, chan<- Segment) error {
 	return map[string]func(*Streamer, chan<- Segment) error{
 		"sample": func(s *Streamer, out chan<- Segment) error {
-			return s.StreamSample(ctx, sample, out)
+			return s.StreamSample(ctx, sample, false, out, Handlers{Issue: issuesOf(s).handle})
 		},
 		"all": func(s *Streamer, out chan<- Segment) error {
-			return s.StreamAll(ctx, out)
+			return s.StreamAll(ctx, out, Handlers{Issue: issuesOf(s).handle})
 		},
 	}
 }
@@ -171,7 +174,7 @@ type testSegment struct {
 // records are named by their full path, and the fields around them are there to
 // be walked over. A partition below zero is one the manifest does not name, as
 // a change stream manifest does not; like one, it records no record counts.
-func testManifest(namespace string, partition int, segments []testSegment) []byte {
+func testManifest(partition int, segments []testSegment) []byte {
 	recorded := make([]map[string]any, 0, len(segments))
 
 	for _, seg := range segments {
@@ -190,7 +193,7 @@ func testManifest(namespace string, partition int, segments []testSegment) []byt
 
 	m := map[string]any{
 		"backup_id":          testBackupID,
-		"namespace":          namespace,
+		"namespace":          testNS,
 		"format_version":     1,
 		"node_id":            testNode,
 		"checksum_algorithm": "crc32c",
@@ -225,11 +228,11 @@ func newTestBackupTree(t *testing.T, partitions, segmentsPerPartition, nodes, se
 	b := newTestBackup(testBackupID)
 
 	for p := range partitions {
-		b.queryPartition(testNS, p, segmentsPerPartition)
+		b.queryPartition(p, segmentsPerPartition)
 	}
 
 	for n := range nodes {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16DC7%02X", n), segmentsPerNode)
+		b.changeNode(fmt.Sprintf("BB951D8A16DC7%02X", n), segmentsPerNode)
 	}
 
 	return b
@@ -245,6 +248,29 @@ type countingStore struct {
 	listedFiles atomic.Int64
 	opened      atomic.Int64
 	openedPaths sync.Map
+
+	mu sync.Mutex
+	// order is every directory whose files were listed, in the order the
+	// listings started.
+	order []string
+}
+
+// recordListing notes that the files of dir are listed.
+func (c *countingStore) recordListing(dir string) {
+	c.listedFiles.Add(1)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.order = append(c.order, dir)
+}
+
+// listings returns every directory whose files were listed, in order.
+func (c *countingStore) listings() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return slices.Clone(c.order)
 }
 
 func (c *countingStore) listLevel(ctx context.Context, dir string, fn func(levelEntry) error) error {
@@ -253,10 +279,16 @@ func (c *countingStore) listLevel(ctx context.Context, dir string, fn func(level
 	return c.store.listLevel(ctx, dir, fn)
 }
 
-func (c *countingStore) listFiles(ctx context.Context, dir string, fn func(file) error) error {
-	c.listedFiles.Add(1)
+func (c *countingStore) listFiles(ctx context.Context, dir string, sorted bool, fn func(file) error) error {
+	c.recordListing(dir)
 
-	return c.store.listFiles(ctx, dir, fn)
+	return c.store.listFiles(ctx, dir, sorted, fn)
+}
+
+func (c *countingStore) listPaths(ctx context.Context, dir string, fn func(string) error) error {
+	c.recordListing(dir)
+
+	return c.store.listPaths(ctx, dir, fn)
 }
 
 func (c *countingStore) open(ctx context.Context, storagePath string) (io.ReadCloser, error) {
@@ -298,6 +330,9 @@ func newTestStreamer(t *testing.T, st store, opts ...Option) *Streamer {
 
 	s, err := newStreamer(st, testBackupID, opts...)
 	require.NoError(t, err)
+
+	// The issue log of the streamer, if a run made one, goes with the test.
+	t.Cleanup(func() { issueLogs.Delete(s) })
 
 	return s
 }
@@ -354,7 +389,7 @@ func TestStreamAll_FindsEverySegmentTheManifestsName(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			require.Equal(t, want, paths(segments))
@@ -371,6 +406,98 @@ func TestStreamAll_FindsEverySegmentTheManifestsName(t *testing.T) {
 	}
 }
 
+// looseBackup is a backup of one query stream partition whose manifest, which
+// names no partition, also records segments segments sitting in data, the data directory itself, the
+// last of them recorded last.
+func looseBackup(t *testing.T, data string, segments int) *testBackup {
+	t.Helper()
+
+	b := newTestBackupTree(t, 1, 1, 0, 0)
+	recorded := make([]testSegment, 0, segments+1)
+
+	for _, p := range b.recorded {
+		recorded = append(recorded, testSegment{name: p, size: int64(len(b.files[p]))})
+	}
+
+	for i := range segments {
+		segPath := path.Join(data, fmt.Sprintf("7-%010d-loose.seg", i))
+		body := segmentBody(80 + i)
+
+		b.put(segPath, body)
+		b.recorded = append(b.recorded, segPath)
+		recorded = append(recorded, testSegment{name: segPath, size: int64(len(body))})
+	}
+
+	// A manifest recording segments of the data directory itself names no
+	// partition: one that does may only record segments of that partition.
+	b.put(b.manifestPath(0), testManifest(-1, recorded))
+
+	return b
+}
+
+// A segment the storage lost does not hide one no manifest names in the same
+// directory, though the directory holds as many segments as recorded.
+func TestStreamAll_MissingSegmentDoesNotHideAnUnrecordedOne(t *testing.T) {
+	t.Parallel()
+
+	const node = "BB951D8A16DC700"
+
+	queryData := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir)
+
+	tests := []struct {
+		name  string
+		give  *testBackup
+		extra string
+	}{
+		{
+			name:  "query stream",
+			give:  newTestBackupTree(t, 1, 5, 0, 0),
+			extra: path.Join(queryData, "p0", testExtraSegment),
+		},
+		{
+			name:  "change stream",
+			give:  newTestBackupTree(t, 1, 1, 1, 5),
+			extra: path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), node, dataDir, testExtraSegment),
+		},
+		{
+			// Segments of the data directory itself, recorded by a manifest
+			// by their full path, are held to what it records too.
+			name:  "segments of the data directory itself",
+			give:  looseBackup(t, queryData, 3),
+			extra: path.Join(queryData, testExtraSegment),
+		},
+	}
+
+	for _, tt := range tests {
+		b := tt.give
+		// The last segment recorded is one of the stream the test is about.
+		b.remove(b.recorded[len(b.recorded)-1])
+		b.put(tt.extra, segmentBody(48))
+
+		for _, tc := range storesOf(t, b) {
+			t.Run(tt.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				s := newTestStreamer(t, tc.store)
+
+				segments := collect(t, func(out chan<- Segment) error {
+					return s.StreamAll(t.Context(), out, Handlers{})
+				})
+
+				var unrecorded []string
+
+				for _, seg := range segments {
+					if seg.Unrecorded {
+						unrecorded = append(unrecorded, seg.Path)
+					}
+				}
+
+				assert.Equal(t, []string{tt.extra}, unrecorded, "unrecorded segments")
+			})
+		}
+	}
+}
+
 func TestStreamAll_SegmentNoManifestNames(t *testing.T) {
 	t.Parallel()
 
@@ -379,7 +506,7 @@ func TestStreamAll_SegmentNoManifestNames(t *testing.T) {
 	// others and marked, because nothing says what it should be.
 	loose := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir, "loose.seg")
 	b.put(loose, segmentBody(32))
-	inPartition := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir, "p0", "extra.seg")
+	inPartition := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir, "p0", testExtraSegment)
 	b.put(inPartition, segmentBody(48))
 
 	want := b.segments()
@@ -391,7 +518,7 @@ func TestStreamAll_SegmentNoManifestNames(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			require.Equal(t, want, paths(segments))
@@ -412,7 +539,6 @@ func TestStreamAll_SegmentNoManifestNames(t *testing.T) {
 			sort.Strings(unrecorded)
 
 			require.Equal(t, []string{loose, inPartition}, unrecorded)
-			assert.Equal(t, int64(2), s.Stats().Unrecorded)
 		})
 	}
 }
@@ -431,7 +557,7 @@ func TestStreamAll_BackupInOrderCostsNoSecondLook(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			require.Equal(t, b.recordedSegments(), paths(segments), "want the segments the manifests record")
@@ -456,7 +582,7 @@ func TestStreamAll_MissingSegmentIsStillNamed(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			// Reading the manifests is what makes a lost segment visible: a
@@ -492,7 +618,7 @@ func TestStreamAll_FallsBackToTheDataOfAStreamWithoutManifests(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			require.Equal(t, want, paths(segments))
@@ -522,7 +648,7 @@ func TestStreamAll_UnusableManifestIsReported(t *testing.T) {
 			// One broken manifest does not stop the run: the partitions the
 			// other manifests describe are still read.
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
 			})
 
 			// The partition of the broken manifest is still read: its segments
@@ -541,10 +667,11 @@ func TestStreamAll_UnusableManifestIsReported(t *testing.T) {
 			assert.Equal(t, 2, unrecorded, "unrecorded segments, want the 2 of the broken manifest")
 
 			stats := s.Stats()
+			issues := issuesOf(s).all()
 
-			require.Equal(t, int64(1), stats.ManifestsFailed, "stats = %+v, want the one unusable manifest reported", stats)
-			require.Len(t, stats.ManifestIssues, 1)
-			assert.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
+			require.Equal(t, int64(1), stats.ManifestIssues, "stats = %+v, want the one unusable manifest reported", stats)
+			require.Len(t, issues, 1)
+			assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 		})
 	}
 }
@@ -567,7 +694,7 @@ func TestStreaming_ManifestTheServerSkipsIsReported(t *testing.T) {
 		},
 		{
 			name:     "manifest recording nothing",
-			giveBody: func([]byte) []byte { return testManifest(testNS, 0, nil) },
+			giveBody: func([]byte) []byte { return testManifest(0, nil) },
 		},
 	}
 
@@ -594,10 +721,11 @@ func TestStreaming_ManifestTheServerSkipsIsReported(t *testing.T) {
 					}
 
 					stats := s.Stats()
+					issues := issuesOf(s).all()
 
-					require.Len(t, stats.ManifestIssues, 1, "stats = %+v, want the skipped manifest reported", stats)
-					require.Equal(t, skipped, stats.ManifestIssues[0].Path)
-					assert.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
+					require.Len(t, issues, 1, "stats = %+v, want the skipped manifest reported", stats)
+					require.Equal(t, skipped, issues[0].Path)
+					assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 				})
 			}
 		}
@@ -651,10 +779,11 @@ func TestStreaming_ManifestEntryTheServerRefusesIsReported(t *testing.T) {
 					}
 
 					stats := s.Stats()
+					issues := issuesOf(s).all()
 
-					require.Len(t, stats.ManifestIssues, 1, "stats = %+v, want the refused manifest reported", stats)
-					require.Equal(t, manifest, stats.ManifestIssues[0].Path)
-					assert.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
+					require.Len(t, issues, 1, "stats = %+v, want the refused manifest reported", stats)
+					require.Equal(t, manifest, issues[0].Path)
+					assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 				})
 			}
 		}
@@ -677,7 +806,7 @@ func TestStreamSample_MalformedEntryOutsideTheSampleIsReported(t *testing.T) {
 			t.Parallel()
 
 			picked := collect(t, func(out chan<- Segment) error {
-				return newTestStreamer(t, tc.store).StreamSample(t.Context(), 1, out)
+				return newTestStreamer(t, tc.store).StreamSample(t.Context(), 1, false, out, Handlers{})
 			})
 			require.Len(t, picked, 1)
 
@@ -692,15 +821,16 @@ func TestStreamSample_MalformedEntryOutsideTheSampleIsReported(t *testing.T) {
 
 			s := newTestStreamer(t, storesOf(t, broken)[i].store)
 			collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 1, out)
+				return s.StreamSample(t.Context(), 1, false, out, Handlers{Issue: issuesOf(s).handle})
 			})
 
 			stats := s.Stats()
+			issues := issuesOf(s).all()
 
-			require.Len(t, stats.ManifestIssues, 1,
+			require.Len(t, issues, 1,
 				"stats = %+v, want the manifest with a broken entry reported", stats)
-			require.Equal(t, manifest, stats.ManifestIssues[0].Path)
-			assert.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
+			require.Equal(t, manifest, issues[0].Path)
+			assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 		})
 	}
 }
@@ -753,7 +883,7 @@ func TestStreamAll_DataDirectoryOfItsOwn(t *testing.T) {
 	s := newTestStreamer(t, &s3Store{client: bucket, bucket: testBucket})
 
 	segments := collect(t, func(out chan<- Segment) error {
-		return s.StreamAll(t.Context(), out)
+		return s.StreamAll(t.Context(), out, Handlers{})
 	})
 
 	require.Equal(t, b.segments(), paths(segments))
@@ -771,7 +901,7 @@ func TestStreamAll_DescribesEverySegment(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			byStream := make(map[Stream]Segment, len(segments))
@@ -812,7 +942,7 @@ func TestStreamAll_UnknownBackupYieldsNothing(t *testing.T) {
 			require.NoError(t, err)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamAll(t.Context(), out)
+				return s.StreamAll(t.Context(), out, Handlers{})
 			})
 
 			require.Empty(t, segments, "streamed segments of a backup that does not exist")
@@ -833,7 +963,7 @@ func TestStreamSample_SizeIsHonoured(t *testing.T) {
 				s := newTestStreamer(t, tc.store)
 
 				segments := collect(t, func(out chan<- Segment) error {
-					return s.StreamSample(t.Context(), n, out)
+					return s.StreamSample(t.Context(), n, false, out, Handlers{})
 				})
 
 				assert.Len(t, segments, n, "sample of %d", n)
@@ -862,7 +992,7 @@ func TestStreamSample_ComesFromTheManifests(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), sampleSize, out)
+				return s.StreamSample(t.Context(), sampleSize, false, out, Handlers{})
 			})
 
 			for _, seg := range segments {
@@ -877,14 +1007,24 @@ func TestStreamSample_ComesFromTheManifests(t *testing.T) {
 				assert.Equal(t, testChecksum, seg.Checksum, msgSegment, seg.Path)
 			}
 
-			// Only the manifests are downloaded to pick a sample; the segments
-			// are downloaded by whoever validates them.
+			// Only the manifests are downloaded, every one a restore reads,
+			// once: the sample is drawn out of the pass counting the records
+			// of the backup. The segments are downloaded by whoever validates
+			// them.
 			stats := s.Stats()
 
-			assert.Equal(t, stats.ManifestsRead, tc.store.opened.Load(),
-				"downloaded files, want only the manifests")
-			assert.Equal(t, int64(21), stats.ManifestsFound, "want the 21 manifests of the backup")
-			assert.Zero(t, stats.ManifestsFailed, "want no manifest failing")
+			const manifests = 21
+
+			assert.EqualValues(t, manifests, stats.ManifestsRead, "manifests the count of the records read")
+			assert.EqualValues(t, manifests, tc.store.opened.Load(), "downloaded files, want every manifest once")
+			tc.store.openedPaths.Range(func(key, _ any) bool {
+				storagePath, ok := key.(string)
+				assert.True(t, ok && isManifest(storagePath), "downloaded %v, want only manifests", key)
+
+				return true
+			})
+			assert.Equal(t, int64(manifests), stats.ManifestsFound, "want the 21 manifests of the backup")
+			assert.Zero(t, stats.ManifestIssues, "want no manifest failing")
 		})
 	}
 }
@@ -903,7 +1043,7 @@ func TestStreamSample_TinySampleGoesWhereTheDataIs(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 1, out)
+				return s.StreamSample(t.Context(), 1, false, out, Handlers{})
 			})
 
 			require.Len(t, segments, 1, "want one segment of the query stream")
@@ -930,7 +1070,7 @@ func TestStreamSample_ChecksumIsCarriedWhateverTheDeclaredAlgorithm(t *testing.T
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out)
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 			})
 
 			for _, seg := range segments {
@@ -953,7 +1093,7 @@ func TestStreamSample_CoversBothStreams(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 40, out)
+				return s.StreamSample(t.Context(), 40, false, out, Handlers{})
 			})
 
 			byStream := make(map[Stream]int)
@@ -988,7 +1128,7 @@ func TestStreamSample_IsRepeatable(t *testing.T) {
 				s := newTestStreamer(t, tc.store, WithSeed(seed))
 
 				return paths(collect(t, func(out chan<- Segment) error {
-					return s.StreamSample(t.Context(), 20, out)
+					return s.StreamSample(t.Context(), 20, false, out, Handlers{})
 				}))
 			}
 
@@ -1012,7 +1152,7 @@ func TestStreamSample_SmallBackupIsSampledWhole(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), len(want)*4, out)
+				return s.StreamSample(t.Context(), len(want)*4, false, out, Handlers{})
 			})
 
 			require.Equal(t, want, unique(paths(segments)), "want every segment of the backup")
@@ -1030,7 +1170,7 @@ func TestStreamSample_NothingIsAskedFor(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 0, out)
+				return s.StreamSample(t.Context(), 0, false, out, Handlers{})
 			})
 
 			require.Empty(t, segments, "a sample of nothing streamed segments")
@@ -1050,7 +1190,7 @@ func TestStreaming_StreamWithoutADataDirectory(t *testing.T) {
 
 	empty := newTestBackupTree(t, 0, 0, 0, 0)
 	for p := range 3 {
-		empty.queryPartition(testNS, p, 0)
+		empty.queryPartition(p, 0)
 	}
 
 	lost := newTestBackupTree(t, 3, 2, 0, 0)
@@ -1084,7 +1224,7 @@ func TestStreaming_StreamWithoutADataDirectory(t *testing.T) {
 				s := newTestStreamer(t, tc.store)
 
 				segments := collect(t, func(out chan<- Segment) error {
-					return s.StreamAll(t.Context(), out)
+					return s.StreamAll(t.Context(), out, Handlers{})
 				})
 
 				require.Equal(t, tt.want, paths(segments), "want the segments the manifests name")
@@ -1110,7 +1250,7 @@ func TestStreamSample_BackupHoldingNothing(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 10_000, out)
+				return s.StreamSample(t.Context(), 10_000, false, out, Handlers{})
 			})
 
 			require.Empty(t, segments, "a backup holding nothing sampled segments")
@@ -1134,7 +1274,7 @@ func TestStreamSample_FallsBackToTheDataOfAStreamWithoutManifests(t *testing.T) 
 			s := newTestStreamer(t, tc.store)
 
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 9, out)
+				return s.StreamSample(t.Context(), 9, false, out, Handlers{})
 			})
 
 			require.Len(t, segments, 9, "sampled segments of a stream without manifests")
@@ -1164,18 +1304,19 @@ func TestStreamSample_UnusableManifestIsReported(t *testing.T) {
 			// A manifest that cannot be read is a finding, not a failure, and
 			// the segments below it are still checked.
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out)
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{Issue: issuesOf(s).handle})
 			})
 
 			require.Len(t, segments, 2, "sampled segments past an unusable manifest")
 
 			stats := s.Stats()
+			issues := issuesOf(s).all()
 
-			require.Equal(t, int64(1), stats.ManifestsFailed,
+			require.Equal(t, int64(1), stats.ManifestIssues,
 				"stats = %+v, want the one unusable manifest to be reported", stats)
-			require.Len(t, stats.ManifestIssues, 1)
+			require.Len(t, issues, 1)
 
-			issue := stats.ManifestIssues[0]
+			issue := issues[0]
 
 			assert.Equal(t, b.manifestPath(0), issue.Path, "want the manifest of partition 0")
 			assert.Equal(t, testNS, issue.Namespace)
@@ -1209,11 +1350,12 @@ func TestStreaming_EmptyManifestIsReported(t *testing.T) {
 				require.NotEmpty(t, segments, "an empty manifest left the run with nothing, want the rest of the backup")
 
 				stats := s.Stats()
+				issues := issuesOf(s).all()
 
-				require.Equal(t, int64(1), stats.ManifestsFailed,
+				require.Equal(t, int64(1), stats.ManifestIssues,
 					"stats = %+v, want the empty manifest to be reported", stats)
-				require.Len(t, stats.ManifestIssues, 1)
-				assert.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
+				require.Len(t, issues, 1)
+				assert.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
 			})
 		}
 	}
@@ -1235,7 +1377,7 @@ func TestStreamSample_ManifestNamingAMissingSegment(t *testing.T) {
 			// The listing no longer holds the segment, but the manifest still
 			// names it, which is the whole point of sampling from manifests.
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 2, out)
+				return s.StreamSample(t.Context(), 2, false, out, Handlers{})
 			})
 
 			require.Contains(t, paths(segments), gone, "want the sample to name the missing segment")
@@ -1284,10 +1426,10 @@ func TestStreaming_StopsOnACanceledContext(t *testing.T) {
 			s := newTestStreamer(t, tc.store)
 
 			out := make(chan Segment, 1)
-			require.ErrorIs(t, s.StreamAll(ctx, out), context.Canceled, "StreamAll()")
+			require.ErrorIs(t, s.StreamAll(ctx, out, Handlers{}), context.Canceled, "StreamAll()")
 
 			out = make(chan Segment, 1)
-			require.ErrorIs(t, s.StreamSample(ctx, 10, out), context.Canceled, "StreamSample()")
+			require.ErrorIs(t, s.StreamSample(ctx, 10, false, out, Handlers{}), context.Canceled, "StreamSample()")
 		})
 	}
 }
@@ -1308,7 +1450,7 @@ func TestStreaming_ThrottlesOnASlowConsumer(t *testing.T) {
 			out := make(chan Segment)
 			done := make(chan error, 1)
 
-			go func() { done <- s.StreamAll(t.Context(), out) }()
+			go func() { done <- s.StreamAll(t.Context(), out, Handlers{}) }()
 
 			count := 0
 			for range out {
@@ -1384,8 +1526,7 @@ func TestStreaming_BackupWrittenUnderAPath(t *testing.T) {
 					}
 
 					stats := s.Stats()
-					assert.Zero(t, stats.ManifestsFailed, "want no failed manifest")
-					assert.Zero(t, stats.Unrecorded, "want no unrecorded segment")
+					assert.Zero(t, stats.ManifestIssues, "want no failed manifest")
 				})
 			}
 		})

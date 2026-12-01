@@ -86,9 +86,6 @@ var (
 	// ErrCommitAbsent is returned for a backup with no commit record, which
 	// is what wrong coordinates or a backup that never finished look like.
 	ErrCommitAbsent = fmt.Errorf("%w: no commit record", errclass.ErrNotFound)
-	// ErrCommitUnreadable is returned for a commit record the storage could
-	// not return.
-	ErrCommitUnreadable = fmt.Errorf("%w: commit record could not be read", errclass.ErrStorage)
 	// ErrCommitCorrupt is returned for a commit record over the size limit or
 	// that is not a JSON object.
 	ErrCommitCorrupt = fmt.Errorf("%w: commit record is not valid", errclass.ErrCorruptData)
@@ -111,9 +108,6 @@ const (
 	CommitPresent CommitState = iota + 1
 	// CommitAbsent is a commit record the storage confirmed is not there.
 	CommitAbsent
-	// CommitUnreadable is a commit record whose presence could not be
-	// established, because the storage failed to return it.
-	CommitUnreadable
 	// CommitCorrupt is a commit record over the size limit or that is not a
 	// JSON object. Reading it again would read the same.
 	CommitCorrupt
@@ -126,8 +120,6 @@ func (s CommitState) String() string {
 		return "present"
 	case CommitAbsent:
 		return "absent"
-	case CommitUnreadable:
-		return "unreadable"
 	case CommitCorrupt:
 		return "corrupt"
 	default:
@@ -142,8 +134,7 @@ func (s CommitState) String() string {
 // fields a restore decides on, read as "?" when present but not a string,
 // empty, or too long.
 type CommitRecord struct {
-	// Err is why the record could not be used. It is set for
-	// CommitUnreadable and CommitCorrupt.
+	// Err is why the record could not be used. It is set for CommitCorrupt.
 	Err error
 	// Path locates the record in the storage.
 	Path string
@@ -191,7 +182,7 @@ func (c *CommitRecord) Refusal(strict bool) error {
 	case CommitCorrupt:
 		return fmt.Errorf("%w: %s: %w", ErrCommitCorrupt, c.Path, c.Err)
 	default:
-		return fmt.Errorf("%w: %s: %w", ErrCommitUnreadable, c.Path, c.Err)
+		return fmt.Errorf("%w: commit record %s was not read", errclass.ErrInvalidConfig, c.Path)
 	}
 
 	if c.Status == StatusAborted {
@@ -210,7 +201,9 @@ func (c *CommitRecord) Refusal(strict bool) error {
 }
 
 // readCommit reads the commit record of the backup. Anything wrong with the
-// record is described by what is returned; only a canceled context is an error.
+// record is described by what is returned. A canceled context is an error, and
+// so is a storage that fails to serve the record: the backup cannot be read,
+// which is not a record a restore refuses.
 func (s *Streamer) readCommit(ctx context.Context) (CommitRecord, error) {
 	record := CommitRecord{Path: path.Join(s.dir, metadataFile)}
 
@@ -219,30 +212,28 @@ func (s *Streamer) readCommit(ctx context.Context) (CommitRecord, error) {
 		return record, ctxErr
 	}
 
-	record.describe(data, err)
+	switch {
+	case errors.Is(err, ErrSegmentMissing):
+		record.State = CommitAbsent
+	case err != nil:
+		return record, fmt.Errorf("failed to read commit record %s: %w", record.Path, storageErr(err))
+	default:
+		record.describe(data)
+	}
 
 	return record, nil
 }
 
-// describe fills the record in from what reading it returned: its body, or why
-// there is none.
-func (c *CommitRecord) describe(data []byte, readErr error) {
-	switch {
-	case errors.Is(readErr, ErrSegmentMissing):
-		c.State = CommitAbsent
-	case readErr != nil:
-		c.State = CommitUnreadable
-		c.Err = readErr
-	default:
-		if err := parseCommit(data, c); err != nil {
-			c.State = CommitCorrupt
-			c.Err = err
+// describe fills the record in from its body.
+func (c *CommitRecord) describe(data []byte) {
+	if err := parseCommit(data, c); err != nil {
+		c.State = CommitCorrupt
+		c.Err = err
 
-			return
-		}
-
-		c.State = CommitPresent
+		return
 	}
+
+	c.State = CommitPresent
 }
 
 // readMetadata downloads the commit record, refusing one larger than the server

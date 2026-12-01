@@ -15,12 +15,15 @@
 package streamers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/pkg/server/internal/manifestname"
@@ -58,6 +61,10 @@ const (
 	manifestSuffix = ".json"
 	// partitionDirPrefix starts the name of a partition directory, p<id>.
 	partitionDirPrefix = "p"
+	// currentDir and parentDir are the path elements that name no directory
+	// of their own.
+	currentDir = "."
+	parentDir  = ".."
 )
 
 // maxManifestsPerPartition is the number of query stream manifests the server
@@ -128,6 +135,8 @@ func cleanPrefix(prefix string) (string, error) {
 		return "", nil
 	case leavesRoot(cleaned):
 		return "", fmt.Errorf("%w: path %q points outside the storage", errclass.ErrInvalidConfig, prefix)
+	case len(cleaned) > maxKeyLength || strings.ContainsFunc(cleaned, unicode.IsControl):
+		return "", fmt.Errorf("%w: path %q is no key prefix a storage holds", errclass.ErrInvalidConfig, prefix)
 	default:
 		return cleaned, nil
 	}
@@ -136,7 +145,7 @@ func cleanPrefix(prefix string) (string, error) {
 // leavesRoot reports whether a clean relative path leads out of the directory
 // it is relative to.
 func leavesRoot(cleaned string) bool {
-	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
+	return cleaned == parentDir || strings.HasPrefix(cleaned, parentDir+"/")
 }
 
 // checkBackupID refuses a backup id that is not the name of a single
@@ -206,6 +215,9 @@ type manifestHeader struct {
 	// IncrRecords is the number of records of the incremental round a query
 	// stream manifest records, or nil when it records none.
 	IncrRecords *int64
+	// Records is the number of records a change stream manifest records
+	// across all of its segments, num_records, or nil when it records none.
+	Records *int64
 }
 
 // manifestSegment is one segment a manifest records: where it is, how big it
@@ -232,7 +244,13 @@ type manifestSegment struct {
 // it is filled in in place rather than returned: a manifest states what it is
 // before stating what it holds.
 func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment) error) error {
-	dec := json.NewDecoder(io.LimitReader(r, manifestname.MaxSize))
+	limited := &valueLimitReader{r: io.LimitReader(r, manifestname.MaxSize)}
+	dec := json.NewDecoder(limited)
+	limited.dec = dec
+
+	// A number skipped over is kept as it is written, so one no float holds
+	// does not make a manifest unusable.
+	dec.UseNumber()
 
 	if err := expectDelim(dec, '{'); err != nil {
 		return err
@@ -251,13 +269,14 @@ func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment
 			err = decodePartition(dec, &header.Partition)
 		case "num_incr_records":
 			err = decodeValue(dec, &header.IncrRecords)
+		case "num_records":
+			err = decodeValue(dec, &header.Records)
 		case "segments":
 			err = decodeSegments(dec, fn)
 		default:
 			// A manifest describes more than the segments it holds, and the
 			// rest of it changes without this package caring.
-			var skipped json.RawMessage
-			err = decodeValue(dec, &skipped)
+			err = skipValue(dec)
 		}
 
 		if err != nil {
@@ -271,6 +290,56 @@ func decodeManifest(r io.Reader, header *manifestHeader, fn func(manifestSegment
 	// that simply recorded fewer segments, which is the one thing a validator
 	// must not conclude on its own.
 	return expectDelim(dec, '}')
+}
+
+// maxManifestValue bounds the bytes a single value of a manifest may take: a
+// segment entry, a field of the header or a string, which the server writes in
+// a few hundred bytes. A value is refused once reading it took more, so what a
+// value costs in memory stays within it and one read of maxManifestRead bytes.
+// The segments a manifest records are walked one at a time, so the manifest as
+// a whole is not held to it.
+const maxManifestValue = 1 << 20
+
+// maxManifestRead is the most bytes a manifest is read by at a time.
+const maxManifestRead = 64 << 10
+
+// errValueTooLarge is the error of a manifest holding a value larger than
+// maxManifestValue.
+var errValueTooLarge = fmt.Errorf("%w: it holds a value larger than %d bytes",
+	ErrManifestUnusable, maxManifestValue)
+
+// valueLimitReader feeds a manifest to dec and refuses to feed it more once the
+// value dec is reading takes more than maxManifestValue bytes. A decoder holds
+// the whole of the value it reads in memory, so without it a manifest that is
+// one huge string would cost as much memory as the size of the manifest.
+type valueLimitReader struct {
+	r   io.Reader
+	dec *json.Decoder
+	// read is the number of bytes handed to dec.
+	read int64
+	// err is errValueTooLarge once a value was refused. It is returned by
+	// every read from then on, as a decoder may read again past an error.
+	err error
+}
+
+func (l *valueLimitReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+
+	// dec asks for more only while it has not found the end of the value it
+	// reads, so what it was handed beyond the start of that value is the
+	// part of it read so far.
+	if l.read-l.dec.InputOffset() > maxManifestValue {
+		l.err = errValueTooLarge
+
+		return 0, l.err
+	}
+
+	n, err := l.r.Read(p[:min(len(p), maxManifestRead)])
+	l.read += int64(n)
+
+	return n, err
 }
 
 // decodeSegments walks the segment array of a manifest.
@@ -304,14 +373,44 @@ func decodeSegments(dec *json.Decoder, fn func(manifestSegment) error) error {
 // same thing.
 func decodeValue(dec *json.Decoder, v any) error {
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("%w: %w", ErrManifestUnusable, err)
+		return readErr(err)
 	}
 
 	return nil
 }
 
+// readErr classifies an error of reading a manifest. One the bytes of the
+// manifest caused, which do not parse, hold the wrong type or end early, is
+// ErrManifestUnusable. Any other is the storage failing to serve them, which
+// a store marks errclass.ErrStorage whatever the error is, or the run stopping
+// the read; it says nothing about the manifest and is returned as it is.
+func readErr(err error) error {
+	var (
+		syntaxErr *json.SyntaxError
+		typeErr   *json.UnmarshalTypeError
+	)
+
+	if errors.Is(err, errclass.ErrStorage) {
+		return fmt.Errorf("failed to read manifest: %w", err)
+	}
+
+	if errors.Is(err, errValueTooLarge) {
+		return err
+	}
+
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %w", ErrManifestUnusable, err)
+	}
+
+	return fmt.Errorf("failed to read manifest: %w", err)
+}
+
 // decodePartition reads the partition a manifest belongs to, which it writes as
-// a number, into the name of the directory holding that partition.
+// a number, into the name of the directory holding that partition. The name
+// locates the segments the manifest names by their bare file name, so it is
+// held to naming one directory of the data directory: a number has to be a
+// partition id, and a name one path element.
 func decodePartition(dec *json.Decoder, out *string) error {
 	var raw json.RawMessage
 
@@ -319,26 +418,89 @@ func decodePartition(dec *json.Decoder, out *string) error {
 		return err
 	}
 
+	// A partition written as null is one the manifest does not name.
+	if string(raw) == "null" {
+		return nil
+	}
+
+	// A number names a partition and a string a directory, whatever the
+	// string holds: a quoted number is a name too.
 	var number json.Number
-	if err := json.Unmarshal(raw, &number); err == nil {
-		*out = partitionDirPrefix + number.String()
+	if len(raw) > 0 && raw[0] != '"' && json.Unmarshal(raw, &number) == nil {
+		digits := number.String()
+
+		id, ok := parsePartitionID(digits)
+		if !ok || strconv.Itoa(id) != digits {
+			return fmt.Errorf("%w: partition %s is not a partition id", ErrManifestUnusable, digits)
+		}
+
+		*out = partitionDirPrefix + digits
 
 		return nil
 	}
 
-	// A manifest that names its partition directly is taken at its word.
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("%w: %w", ErrManifestUnusable, err)
+	// A manifest that names its partition directly is taken at its word, as
+	// long as the word names one directory.
+	var name string
+	if err := json.Unmarshal(raw, &name); err != nil {
+		return readErr(err)
 	}
 
+	if !isPathElement(name) {
+		return fmt.Errorf("%w: partition %q does not name a directory", ErrManifestUnusable, name)
+	}
+
+	*out = name
+
 	return nil
+}
+
+// isPathElement reports whether name is one element of a path, which joined to
+// a directory stays in it.
+func isPathElement(name string) bool {
+	return name != "" && name != currentDir && name != parentDir && !strings.ContainsAny(name, `/\`) &&
+		isName(name)
+}
+
+// skipValue reads one value of a manifest without keeping it. It is read token
+// by token, so a value of many parts, as large as the manifest may be, is not
+// held whole.
+func skipValue(dec *json.Decoder) error {
+	depth := 0
+
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return readErr(err)
+		}
+
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+
+		if depth == 0 {
+			return nil
+		}
+	}
+}
+
+// isManifestIssue reports whether err, met reading a manifest, is an issue of
+// the manifest a restore trips over, rather than the storage failing or the run
+// stopping the read.
+func isManifestIssue(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && (errors.Is(err, ErrManifestUnusable) || errors.Is(err, ErrSegmentMissing))
 }
 
 // readKey reads the name of the next field of an object.
 func readKey(dec *json.Decoder) (string, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrManifestUnusable, err)
+		return "", readErr(err)
 	}
 
 	key, ok := tok.(string)
@@ -354,7 +516,7 @@ func readKey(dec *json.Decoder) (string, error) {
 func expectDelim(dec *json.Decoder, want json.Delim) error {
 	tok, err := dec.Token()
 	if err != nil {
-		return fmt.Errorf("%w: expected %q: %w", ErrManifestUnusable, want, err)
+		return fmt.Errorf("expected %q: %w", want, readErr(err))
 	}
 
 	if got, ok := tok.(json.Delim); !ok || got != want {
@@ -384,23 +546,89 @@ func (m manifestSegment) check() error {
 //
 // A manifest names a segment by its path from the path the backup was written
 // under, prefix, the backup id included: the server leaves its own path out of
-// what it records. A name without a slash is taken to be a file name in the
-// data directory of the partition the manifest belongs to, so that a manifest
+// what it records. Such a path has to start with backupID, so a manifest
+// cannot point at a segment of another backup or at any other object of the
+// storage. It also has to lead into the data directory, data, and into the
+// directory of the partition the manifest belongs to when the manifest names
+// one, so a manifest cannot point at a segment of another partition or of
+// another stream. A name without a slash is taken to be a file name in the data
+// directory of the partition the manifest belongs to, so that a manifest
 // written the short way is still usable.
-func (m manifestSegment) resolve(prefix, data, partition string) (string, error) {
-	name := strings.TrimSpace(m.SegmentName)
+func (m manifestSegment) resolve(prefix, backupID, data, partition string) (string, error) {
+	// The name is taken as it is recorded, as a restore takes it: one with
+	// spaces around it is not the same object as one without.
+	name := m.SegmentName
+
+	// named is the part of the path the manifest says, which is what is held
+	// to the names a storage holds; the rest is the layout of the backup.
+	var resolved, named string
 
 	switch {
 	case name == "":
 		return "", fmt.Errorf("%w: it records a segment without a name", ErrManifestUnusable)
+	case name == currentDir || name == parentDir:
+		return "", fmt.Errorf("%w: segment %q points outside the storage", ErrManifestUnusable, name)
 	case strings.Contains(name, "/"):
-		cleaned := path.Clean(name)
-		if path.IsAbs(cleaned) || leavesRoot(cleaned) {
+		named = path.Clean(name)
+		if path.IsAbs(named) || leavesRoot(named) {
 			return "", fmt.Errorf("%w: segment %q points outside the storage", ErrManifestUnusable, name)
 		}
 
-		return path.Join(prefix, cleaned), nil
+		if !strings.HasPrefix(named, backupID+"/") {
+			return "", fmt.Errorf("%w: segment %q points outside backup %q",
+				ErrManifestUnusable, name, backupID)
+		}
+
+		resolved = path.Join(prefix, named)
+
+		// A restore of the partition the manifest belongs to loads what the
+		// manifest records, so a segment of another partition, or of another
+		// stream, would restore records the partition does not hold.
+		home := path.Join(data, partition)
+		if !strings.HasPrefix(resolved, home+"/") {
+			return "", fmt.Errorf("%w: segment %q is not in %q",
+				ErrManifestUnusable, name, home)
+		}
 	default:
-		return path.Join(data, partition, name), nil
+		named = path.Join(partition, name)
+		resolved = path.Join(data, named)
 	}
+
+	if !isStoragePath(named) || len(resolved) > maxKeyLength {
+		return "", fmt.Errorf("%w: segment %q is no name a storage holds", ErrManifestUnusable, name)
+	}
+
+	return resolved, nil
+}
+
+const (
+	// maxKeyLength is the longest key of an object storage, in bytes.
+	maxKeyLength = 1024
+	// maxNameLength is the longest name of a file, in bytes.
+	maxNameLength = 255
+)
+
+// isStoragePath reports whether a storage can hold an object at storagePath as
+// far as its elements go: no control character, and no element longer than a
+// file name. The length of the whole key is the caller's to check. A path no
+// storage holds says something about the manifest naming it, rather than about
+// the storage asked for it.
+func isStoragePath(storagePath string) bool {
+	for elem := range strings.SplitSeq(storagePath, "/") {
+		if !isName(elem) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isName reports whether name can be the name of a file: no longer than a file
+// name, and holding no control character.
+func isName(name string) bool {
+	if len(name) > maxNameLength {
+		return false
+	}
+
+	return !strings.ContainsFunc(name, unicode.IsControl)
 }

@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 
 	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/models"
 )
 
 // errStopListing ends a listing early without failing it. A sampler asks for a
@@ -74,13 +76,91 @@ type store interface {
 
 	// listFiles calls fn for every file below dir, recursively, and stops
 	// without failing when fn returns errStopListing. A directory that does
-	// not exist yields nothing.
-	listFiles(ctx context.Context, dir string, fn func(file) error) error
+	// not exist yields nothing. The files come in the lexical order of their
+	// paths when sorted is set, which keeps a seeded sample drawn from a
+	// directory repeatable, and in no particular order otherwise, which a
+	// local directory hands over a batch of entries at a time rather than
+	// reading it whole to sort it.
+	listFiles(ctx context.Context, dir string, sorted bool, fn func(file) error) error
+
+	// listPaths calls fn with the path of every file below dir, recursively,
+	// in no particular order, and stops like listFiles does. It is listFiles
+	// for a caller that needs no more than the paths, which a local directory
+	// hands over without reading anything about every file.
+	listPaths(ctx context.Context, dir string, fn func(string) error) error
 
 	// open reads one file, returning ErrSegmentMissing when there is no such
 	// file. It is the only operation of this interface that transfers the
 	// contents of a backup.
 	open(ctx context.Context, path string) (io.ReadCloser, error)
+}
+
+// retrier is a store whose downloads can be retried.
+type retrier interface {
+	// withRetry returns the store retrying its downloads by policy.
+	withRetry(policy *models.RetryPolicy, logger *slog.Logger) store
+}
+
+// storageBody is a download of a store. An error reading it, but for the end of
+// it, is the storage failing to serve it, which is an errclass.ErrStorage
+// whatever the error is, an unexpected end of it included: what was downloaded
+// is not what the storage holds, and says nothing about it. So is an end of it
+// before the size the storage said the object has: a backup is not written to
+// once it is over, so a download ending early is one the storage broke off.
+type storageBody struct {
+	io.ReadCloser
+
+	path string
+	// size is the size the storage said the object has, unknownSize when it
+	// did not say, and read how much of it was read.
+	size int64
+	read int64
+}
+
+// storageErr marks err as the storage failing, when the store reporting it did
+// not mark it so itself.
+func storageErr(err error) error {
+	if errors.Is(err, errclass.ErrStorage) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", errclass.ErrStorage, err)
+}
+
+// unknownSize is the size of a download the storage said no size of.
+const unknownSize = -1
+
+// newStorageBody wraps a download of path, of size bytes or unknownSize.
+func newStorageBody(body io.ReadCloser, storagePath string, size int64) *storageBody {
+	return &storageBody{ReadCloser: body, path: storagePath, size: size}
+}
+
+func (b *storageBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+
+	switch {
+	case err == nil:
+	case errors.Is(err, io.EOF):
+		if b.size != unknownSize && b.read < b.size {
+			err = fmt.Errorf("%w: read %s: %d of %d bytes: %w",
+				errclass.ErrStorage, b.path, b.read, b.size, io.ErrUnexpectedEOF)
+		}
+	default:
+		err = fmt.Errorf("%w: read %s: %w", errclass.ErrStorage, b.path, err)
+	}
+
+	return n, err
+}
+
+// limitable is a store whose requests can share a limit. A store wrapping
+// another one implements it by wrapping what the inner store's limited
+// returns; one that does not is used without a limit.
+type limitable interface {
+	// limited returns the same store, starting no more requests at once than
+	// limit lets it. A slot is held for the request alone, never while a
+	// caller is handed what it returned.
+	limited(limit *limiter) store
 }
 
 // stopped turns the way a caller says it has seen enough into the end of a
@@ -109,6 +189,41 @@ func listDirs(ctx context.Context, st store, dir string) ([]string, error) {
 	}
 
 	return dirs, nil
+}
+
+// limiter bounds the requests running at once, whichever part of a run sends
+// them. A nil limiter bounds nothing.
+type limiter struct {
+	slots chan struct{}
+}
+
+// newLimiter creates a limiter of n slots.
+func newLimiter(n int) *limiter {
+	return &limiter{slots: make(chan struct{}, max(n, 1))}
+}
+
+// acquire takes a slot, waiting for one to be given back, or gives up when ctx
+// is done.
+func (l *limiter) acquire(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+
+	select {
+	case l.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// release gives back a slot taken by acquire.
+func (l *limiter) release() {
+	if l == nil {
+		return
+	}
+
+	<-l.slots
 }
 
 // send hands v to ch, giving up when ctx is done, so a canceled run never

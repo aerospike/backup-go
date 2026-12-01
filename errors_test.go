@@ -17,6 +17,7 @@ package backup
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -376,7 +377,7 @@ func TestErrorClass_ExactlyOne(t *testing.T) {
 		{
 			name: "segment validator without a streamer",
 			call: func() error {
-				_, err := segvalidator.NewSegValidator(nil)
+				_, err := segvalidator.NewSegValidator(nil, io.Discard)
 				return err
 			},
 			want: ErrInvalidConfig,

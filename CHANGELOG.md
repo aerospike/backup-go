@@ -87,6 +87,52 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - `ResponseRestoreState.GenerationSkipped` reports `generation_skipped` of a fuzzy restore: the
   records of `Filtered` left as they are because the live record's generation is not lower than
   the backup copy's. Merged across the nodes, it is summed. (BKRS-609)
+- `pkg/server/segvalidator.SegValidator.Progress` reports how far a validation run is, as a
+  `models.ValidationProgress` safe to read from another goroutine while `Validate` runs: the
+  segments checked out of the segments to check, the directories counted out of the directories
+  to count, a percentage for each, and `Pct`, the progress of the run, which reaches 100 only
+  once the run is over. Until every segment is named, a full run takes the segments to check
+  from the count, or from the estimate of the streamer while it counts or when the count failed,
+  and sets `SegmentsToCheckEstimated`. It takes nothing from the streamer before the streamer
+  started the run, so it never reports what another run counted. A `SegValidator` runs one
+  `Validate` at a time. (BKRS-573)
+- `streamers.Stats` reports the count of the segments a backup holds: `Named`,
+  `SegmentsCounted`, `SegmentsEstimate`, `DirectoriesToCount`, `DirectoriesCounted`, `CountDone`
+  and `CountErr`, the failure of the count, or `streamers.ErrNotCounted` for a run that did not
+  count and has no failure to tell why.
+  `models.UnknownTotalSegments` is the `TotalSegments` of a run that could not count them.
+  (BKRS-573)
+- `segvalidator.WithParseSegments` turns on parsing segments record by record. A full run that
+  parses also compares the records of every change stream manifest it read whole with its
+  `num_records`, a recorded 0 and a manifest naming no segment included, and reports a
+  difference as a manifest issue with `ErrRecordCountMismatch`. Before, only query stream
+  segments were compared, against their `record_count`. `streamers.Handlers.ChangeManifest` is
+  handed every change stream manifest a full run read whole, as a `streamers.ChangeManifest`.
+  (BKRS-573)
+- `models.ValidationReport.ManifestRecords` reports the records of the backup as its manifests
+  record them, without reading a segment: `Total`, `BaseRound`, `IncrementalRound`,
+  `Unclassified` and `ChangeStream` (the `num_records` of the manifest of every node a restore
+  reads), for a sampled run too. `Partial` is set when the counts are short of what the backup
+  holds: a manifest is broken, records no count or one that a segment cannot hold, a stream
+  holds segments no manifest records, or the segments of a stream whose manifests record none
+  were not counted because the storage refused to list another stream.
+  `streamers.Stats.ManifestRecords` and
+  `ManifestRecordsPartial` report the same from the streamer. `ValidationReport.SegmentsParsed`
+  tells whether the segments were parsed, and `SkippedSegments` counts the segments not
+  checked. (BKRS-573)
+- `streamers.WithRetryPolicy` sets how a download of a segment or a manifest from S3 that the
+  storage breaks off is retried: it is resumed from where it broke off, for the same version of
+  the object (its ETag), by `io/storage/common.NewRetryableReader`. The default is
+  `models.NewDefaultRetryPolicy`; nil retries nothing. A download the storage refuses to resume,
+  because the object changed or it served another range, is not retried again and fails with
+  that refusal. (BKRS-573)
+- `streamers.Handlers.Started` is called once a run started, after `Stats` was cleared of what
+  the run before it reported, and `streamers.Handlers.Finished` is handed what `Stats` reports
+  of the run once it is over, before the streamer serves another run. An implementation of
+  `segvalidator.Streamer` calls both: `SegValidator.Progress` takes nothing from `Stats` before
+  `Started`, and the report and `Progress` take what `Finished` was handed from then on, so a
+  run sharing its streamer with another `SegValidator` never reports what the other one
+  counted. (BKRS-573)
 
 ### Changed
 
@@ -134,6 +180,100 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   keep `-` (`job-id`, `backup-id`, `backup-rps`, ...). A server that still sends the old names
   is no longer supported. The fields of `ResponseBackupState` and `ResponseRestoreState` are
   unchanged. (BKRS-598)
+- `streamers.WithConcurrency` bounds the requests a whole validation run starts against the
+  storage, the listings counting the backup included, for both `streamers.NewS3` and
+  `streamers.NewLocal`; before, every part of a run had a limit of its own. The body of a
+  manifest is read outside of the limit, and `OpenSegment` downloads are not limited.
+  (BKRS-573)
+- An implementation of `segvalidator.Streamer` counts the segments the backup holds and
+  reports them in `Stats`; the count of one that does not is taken as not done, with
+  `streamers.ErrNotCounted`, and the report gives `TotalSegments` as
+  `models.UnknownTotalSegments` with a warning. `Streamer.Stats` is safe to read while a run
+  goes on, and a `streamers.Streamer` clears it when a run starts, so one streamer can serve
+  several runs without their numbers adding up. An implementation calls `Handlers.Started` once
+  it cleared them, and `Handlers.Finished` once the run is over. (BKRS-573)
+- `streamers.Streamer.StreamSample` and `StreamAll` count the segments the backup holds while
+  they name segments: a sample now lists every data directory of the streams a restore reads,
+  so its listing grows with the backup. Both close `out` once the last segment is sent and
+  return once the count is done too. A run that fails before it counts reports the failure in
+  `Stats.CountErr`. (BKRS-573)
+- In a full `pkg/server/segvalidator` run, `models.ValidationReport.TotalSegments` is the
+  number of segments the storage holds, where it was the number of segments the run named. A
+  run checks the segments the manifests record, so `CheckedSegments` exceeds it by
+  `Manifests.MissingSegments` when segments are missing, and it is
+  `models.UnknownTotalSegments` when the count failed. A full run looks for the segments no
+  manifest names in what the count listed, so it lists every data directory once, unless the
+  count gave up on a stream or the stream falls back to its data directories. (BKRS-573)
+- `pkg/server/segvalidator` no longer parses segments by default. Before, every segment checked
+  was parsed record by record, which costs CPU and memory. Now a segment a manifest names is
+  streamed through CRC-32C and compared with the size and checksum the manifest records, so a
+  corrupted byte is still found, but a record that does not parse, a record outside its
+  partition and a wrong record count are found only with `WithParseSegments(true)`. Segments no
+  manifest names have nothing to be compared with, so they are not downloaded: they are counted
+  in `models.ValidationReport.SkippedSegments`, and the unrecorded ones in
+  `Manifests.Unrecorded` as before. Without parsing, `TotalRecords`, `BaseRoundRecords`,
+  `IncrementalRoundRecords`, `UnclassifiedRecords`, `ChangeStreamRecords`, `TotalBytes` and
+  `Manifests.UnrecordedRecords` are 0; use `ManifestRecords` instead.
+  `models.ValidationProgress.SkippedSegments` counts the skipped segments, and `CheckedPct`
+  counts them as done. (BKRS-573)
+- A sampled `streamers.Streamer.StreamSample` run reads every manifest a restore reads, in
+  parallel, once: one manifest download per partition and per node, and no segment download.
+  The same pass counts the records of the whole backup, checks every manifest the way a full
+  run does and draws the sample. Before, the manifests the sample was drawn from were listed
+  and downloaded a second time. The sample is drawn uniformly from every segment the manifests
+  record, not from a few manifests picked out of a listing, and the same `WithSeed` gives the
+  same sample whatever order the manifests are read in. The segments are sent once every
+  manifest has been read, so checking starts after that rather than as the first manifests
+  arrive. So
+  `Stats.ManifestsFound`, `ManifestsRead`, `ManifestIssues`, `ManifestsSuperseded` and
+  `EmptyNamespaces`, and the `models.ManifestReport` built from them, describe the whole backup
+  in a sampled run too, where they described what the sample looked at. A sampled run now
+  reports a partition with more manifests than the server restores, a namespace without query
+  stream manifests and a change stream of more nodes than the server restores. A storage that
+  fails to list or serve a manifest fails the run, as it fails a full run, and so does one that
+  fails to list the data of a stream whose manifests record no segment, as what the stream
+  holds cannot be told. `WithScanLimit` bounds only the listings of the data directories a
+  stream whose manifests record no segment is sampled from; it no longer bounds the manifests
+  a sample is drawn from. (BKRS-573)
+- `pkg/server/segvalidator` writes the issues it finds to a writer instead of keeping them in
+  the report. Before, the report held up to 1000 issues per list (`WithMaxIssues`), the
+  streamer kept up to 100 manifest issues, and the rest were only counted. Now
+  `segvalidator.NewSegValidator(streamer, issues, opts...)` takes a mandatory `io.Writer` (nil
+  fails with `ErrInvalidConfig`), and every issue a restore would trip over is written to it as
+  it is found, one `models.Issue` per line as JSON: `kind` (`segment`, `manifest` or `commit`),
+  `stream`, `namespace`, `manifest`, `segment`, `commitRecord`, `recordIndex`, `offset` and
+  `error`. Nothing is held in memory and nothing is capped. A run that finds nothing wrong
+  writes nothing; unrecorded segments are not issues, as a restore does not read them, and are
+  only counted. A commit record a restore refuses is written as soon as it is read. A read the
+  storage or a stopping run broke off is not written as an issue of the segment or manifest. In
+  a sampled run, every manifest a restore cannot read is written once, whether or not the
+  sample drew from it. A writer that fails stops `Validate` with its error.
+  `models.ValidationReport.Issues` is now the number of issues written. (BKRS-573)
+- `pkg/server/segvalidator` fails with an `ErrStorage` error when the storage fails to serve
+  anything of the backup it reads, once the download is retried (see
+  `streamers.WithRetryPolicy`): a segment, a manifest, or the commit record. A backup that
+  cannot be read is not passed for a broken one. A download that ends before the size the
+  storage gave its object, or that is resumed with anything but the rest of the object, is the
+  storage failing too. Before, a segment the storage failed to serve was reported as a broken
+  segment, a manifest whose download a dropped connection broke off as an unusable manifest, a
+  commit record the storage failed to serve as one a restore refuses, and a directory whose
+  manifests the storage failed to serve again went unchecked for segments no manifest names.
+  A run the caller stops fails with the error of its context, not with `ErrStorage` for a
+  download the stop broke off. (BKRS-573)
+- `streamers.Streamer.StreamAll` and `StreamSample` take `streamers.Handlers`, which are handed
+  what a run learns as it learns it: every manifest issue (`Issue`, a `streamers.ManifestIssue`
+  with its `Stream`), the commit record (`Commit`) and every change stream manifest a full run
+  read whole (`ChangeManifest`). A run stops on the first error a handler returns, and returns
+  it. A `streamers.Streamer` serves one run at a time: a run started while another goes on
+  fails with `streamers.ErrRunning`, and so does a `SegValidator.Validate` called while another
+  goes on, which leaves the progress of that one alone. `streamers.Stats.ManifestIssues` is now
+  the count that was `ManifestsFailed`. (BKRS-573)
+- `streamers.Streamer.StreamSample` takes `recordedOnly`. When it is set, a stream whose
+  manifests record no segment is left out of the sample and its share is taken from the
+  streams whose manifests do, instead of being sampled from its data directories. A
+  `pkg/server/segvalidator` run without `WithParseSegments(true)` sets it, as it skips a
+  segment no manifest records: before, such a run could check fewer segments than asked for,
+  for example 7 out of 10, although the manifests recorded enough. (BKRS-573)
 
 ### Removed
 
@@ -144,6 +284,16 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `Deleted`, which `restore-status` no longer reports. (BKRS-494)
 - The redaction of info command values in errors: no parameter of the server carries a secret,
   as each node resolves its object storage credentials itself. (BKRS-494)
+- From `pkg/server/segvalidator`: `WithMaxIssues`, the issue lists `ManifestReport.Issues`,
+  `ManifestReport.UnrecordedExamples` and `streamers.Stats.ManifestIssues` (its name now holds
+  the count), `ValidationReport.Truncated`, `ManifestReport.Truncated`, the types
+  `models.ValidationIssue` and `models.ManifestIssue`, and `models.UnknownRecordIndex`. The
+  issues are written to the writer of the validator instead. (BKRS-573)
+- `streamers.CommitUnreadable` and `streamers.ErrCommitUnreadable`: a commit record the storage
+  fails to serve fails the run with `ErrStorage` instead of being described as one a restore
+  refuses. (BKRS-573)
+- `streamers.Stats.Unrecorded`: nothing read it, and the report counts the segments no
+  manifest names in `models.ManifestReport.Unrecorded`. (BKRS-573)
 
 ### Fixed
 
@@ -168,6 +318,56 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   fails with `ErrCorruptData` if the state has no saved partition filters, a partition range
   outside `[0, 4096)` or an invalid counter. At most 512 MiB of a state file is read.
   (BKRS-524)
+- A sampled `pkg/server/segvalidator` run reported the size of the sample as
+  `models.ValidationReport.TotalSegments`, so it always equaled `CheckedSegments`. It now
+  reports the number of segments the data directories of the streams a restore reads hold,
+  counted alongside the check, and `CheckedSegments` stays the size of the sample. A check that
+  finishes first waits for the count and logs that it does. A count the storage refuses does
+  not fail the run: `TotalSegments` is then `models.UnknownTotalSegments` and a warning is
+  logged. (BKRS-573)
+- `io/storage/common.RetryableReader` created without a logger panicked when it failed to reopen
+  a stream it was retrying. A nil logger now discards what the reader logs, and the reader
+  retries the stream as one with a logger does. (BKRS-573)
+- `pkg/server/segvalidator` took the `partition_id` of a manifest at its word, and a manifest
+  naming its partition as a path, or a segment named `.` or `..`, could make it download an
+  object outside the backup from S3. Such a manifest is now reported as unusable: a number has
+  to be a partition id, and a string one directory, a quoted number included. So is a manifest
+  naming a segment by a path that does not start with the backup id, which made it check a
+  segment of another backup, or any object of the storage, in place of one of its own. So is a
+  manifest naming a segment no storage holds: a name with a control character, an element
+  longer than 255 bytes, or a key longer than 1024 bytes, which was reported as a broken
+  segment. So is a manifest naming a segment by a path outside the data directory of its
+  stream or, when the manifest names its partition, outside the directory of that partition:
+  a restore of the partition would load the records of another one, and the run passed it. A
+  `partition_id` written as null is one the manifest does not name. A path given with
+  `streamers.WithPath` holding a control character or longer than 1024 bytes fails with
+  `ErrInvalidConfig`. (BKRS-573)
+- A sampled `streamers.Streamer.StreamSample` run could send fewer segments than asked for
+  although the backup held enough: a partition or a stream recording fewer segments than its
+  share of the sample left the rest of its share unfilled. For example, a sample of 10 out of a
+  partition of 1 segment and one of 50 sent 6. The share a partition or a stream cannot fill is
+  now taken from the others, so a sample holds as many segments as asked for, or every segment
+  the manifests record when they record fewer. A segment two manifests record takes one place
+  of the sample. (BKRS-573)
+- A full `pkg/server/segvalidator` run missed a segment no manifest names in a directory where
+  a segment the manifests record was missing: the directory held as many segments as recorded,
+  so it was not looked at. It is now looked at whenever it holds other segments than the
+  manifests record. (BKRS-573)
+- A manifest that broke after naming some of its segments left the other segments of its
+  directory unchecked and uncounted in a full `pkg/server/segvalidator` run. They are now
+  reported in `models.ManifestReport.Unrecorded`, as they are for a manifest that breaks before
+  naming any. (BKRS-573)
+- `pkg/server/segvalidator` read a manifest value of any size into memory, up to the 256 MiB a
+  manifest may take, so a manifest holding one huge string could cost gigabytes over the
+  manifests read at once. A manifest holding a value larger than 1 MiB is now reported as
+  unusable; the manifest as a whole may still take 256 MiB. (BKRS-573)
+- `streamers.NewLocal` followed a symbolic link in the backup that led out of the root
+  directory and read what it pointed to. Such a link now fails the run as the storage failing;
+  a link that stays in the root, and a root directory that is a link, are followed as before.
+  (BKRS-573)
+- `pkg/server/segvalidator` trimmed the spaces around the name of a segment a manifest records,
+  and so could check another object than the one a restore reads. The name is now used as it
+  is recorded. (BKRS-573)
 
 ## [0.13.0] - 2026-11-03
 

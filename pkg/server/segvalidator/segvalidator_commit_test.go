@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aerospike/backup-go/pkg/server/segvalidator/models"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/segment"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/streamers"
 	"github.com/stretchr/testify/assert"
@@ -76,13 +77,15 @@ func TestSegValidator_BlockTypeOfTheStream(t *testing.T) {
 			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 			require.NoError(t, err)
 
+			issues := issuesOf(t, streamer)
+
 			if tt.wantErr == nil {
-				assert.False(t, report.Failed(), "issues: %v", report.Issues)
+				assert.False(t, report.Failed(), msgValidateIssues, issues)
 				return
 			}
 
-			require.Len(t, report.Issues, 1)
-			require.ErrorIs(t, report.Issues[0].Err, tt.wantErr)
+			require.Len(t, issues, 1)
+			assertIssueErr(t, &issues[0], tt.wantErr)
 			assert.EqualValues(t, 1, report.InvalidSegments)
 		})
 	}
@@ -176,15 +179,25 @@ func TestSegValidator_CommitRecord(t *testing.T) {
 			assert.Equal(t, tt.give.AchievedConsistency, commit.AchievedConsistency)
 			assert.Zero(t, report.InvalidSegments)
 
+			issues := issuesOf(t, streamer)
+
 			if tt.wantRefusal == nil {
 				require.NoError(t, commit.Refusal)
 				assert.False(t, report.Failed())
+				assert.Empty(t, issues, "a run that found nothing wrong writes nothing")
 
 				return
 			}
 
 			require.ErrorIs(t, commit.Refusal, tt.wantRefusal)
 			assert.True(t, report.Failed())
+
+			// The refusal is written out as the one issue of the backup.
+			require.Len(t, issues, 1)
+			assert.Equal(t, models.IssueKindCommit, issues[0].Kind)
+			assert.Equal(t, metadataPath, issues[0].CommitRecord)
+			assertIssueErr(t, &issues[0], tt.wantRefusal)
+			assert.EqualValues(t, 1, report.Issues)
 		})
 	}
 }
@@ -227,8 +240,11 @@ func TestSegValidator_CommitRecordWithoutData(t *testing.T) {
 	assert.Equal(t, streamers.BackupTypeFull, report.Commit.BackupType)
 	assert.Equal(t, stubNS, report.Commit.Namespace)
 	require.NoError(t, report.Commit.Refusal)
-	require.Len(t, report.Manifests.Issues, 1)
-	require.ErrorIs(t, report.Manifests.Issues[0].Err, streamers.ErrNoQueryManifests)
+
+	issues := issuesOf(t, streamer)
+	require.Len(t, issues, 1)
+	assert.Equal(t, models.IssueKindManifest, issues[0].Kind)
+	assertIssueErr(t, &issues[0], streamers.ErrNoQueryManifests)
 }
 
 // A backup id nothing was written under is not a backup at all.

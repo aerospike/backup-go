@@ -26,9 +26,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,7 +205,7 @@ func TestS3Store_ListFilesPaginates(t *testing.T) {
 
 	var found []string
 
-	err := st.listFiles(t.Context(), path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir),
+	err := st.listFiles(t.Context(), path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), dataDir), true,
 		func(f file) error {
 			found = append(found, f.Path)
 
@@ -227,7 +229,7 @@ func TestS3Store_ListFilesStops(t *testing.T) {
 
 	seen := 0
 
-	err := st.listFiles(t.Context(), testBackupID, func(file) error {
+	err := st.listFiles(t.Context(), testBackupID, true, func(file) error {
 		seen++
 
 		return errStopListing
@@ -250,7 +252,7 @@ func TestS3Store_DirectoryMarkersAreNotFiles(t *testing.T) {
 
 	var found []string
 
-	err := st.listFiles(t.Context(), testBackupID, func(f file) error {
+	err := st.listFiles(t.Context(), testBackupID, true, func(f file) error {
 		found = append(found, f.Path)
 
 		return nil
@@ -280,6 +282,30 @@ func TestIsNotFound(t *testing.T) {
 	assert.False(t, isNotFound(&types.NoSuchBucket{}), "isNotFound(NoSuchBucket), want a missing bucket to be a failure")
 }
 
+func TestIsPreconditionFailed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		give error
+		want bool
+	}{
+		{name: "no error"},
+		{name: "not an API error", give: errors.New("connection reset")},
+		{name: "precondition failed", give: &smithy.GenericAPIError{Code: "PreconditionFailed"}, want: true},
+		{name: "status code", give: &smithy.GenericAPIError{Code: "412"}, want: true},
+		{name: "another API error", give: &types.NoSuchKey{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, isPreconditionFailed(tt.give))
+		})
+	}
+}
+
 func TestS3Store_ListingFails(t *testing.T) {
 	t.Parallel()
 
@@ -288,11 +314,11 @@ func TestS3Store_ListingFails(t *testing.T) {
 	// empty backup.
 	st := &s3Store{client: newFakeBucket(b.files), bucket: "no-such-bucket"}
 
-	require.Error(t, st.listLevel(t.Context(), testBackupID, func(levelEntry) error { return nil }),
-		"listLevel() of an unreachable bucket succeeded")
+	require.ErrorIs(t, st.listLevel(t.Context(), testBackupID, func(levelEntry) error { return nil }),
+		errclass.ErrStorage, "listLevel() of an unreachable bucket")
 
-	assert.Error(t, st.listFiles(t.Context(), testBackupID, func(file) error { return nil }),
-		"listFiles() of an unreachable bucket succeeded")
+	assert.ErrorIs(t, st.listFiles(t.Context(), testBackupID, true, func(file) error { return nil }),
+		errclass.ErrStorage, "listFiles() of an unreachable bucket")
 }
 
 func TestS3Store_GetFails(t *testing.T) {
@@ -303,6 +329,7 @@ func TestS3Store_GetFails(t *testing.T) {
 	_, err := st.open(t.Context(), path.Join(testBackupID, "manifest.json"))
 
 	require.ErrorIs(t, err, errBucket, "want the failure of the request")
+	require.ErrorIs(t, err, errclass.ErrStorage, "want the failure of the storage")
 
 	// A request that failed says nothing about whether the object is there.
 	assert.NotErrorIs(t, err, ErrSegmentMissing, "want a failed request")

@@ -39,7 +39,7 @@ func commitBody(namespace, backupType string) []byte {
 
 // The server restores a partition from a bounded number of manifests and fails
 // the restore of a partition that has more.
-func TestStreamAll_PartitionWithTooManyManifests(t *testing.T) {
+func TestStreaming_PartitionWithTooManyManifests(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -52,32 +52,37 @@ func TestStreamAll_PartitionWithTooManyManifests(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		b := newTestBackupTree(t, 2, 1, 0, 0)
+		b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
 
-			b := newTestBackupTree(t, 2, 1, 0, 0)
-			b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
+		root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), manifestDir)
+		for i := range tt.giveExtra {
+			b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(0, nil))
+		}
 
-			root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), manifestDir)
-			for i := range tt.giveExtra {
-				b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(testNS, 0, nil))
-			}
+		dir := t.TempDir()
+		writeBackup(t, dir, b)
 
-			dir := t.TempDir()
-			writeBackup(t, dir, b)
-			s := newTestStreamer(t, &localStore{root: dir})
+		// A sampled run checks every manifest too, and reports each issue
+		// once.
+		for runName, run := range streamRuns(t.Context(), 1) {
+			t.Run(tt.name+"/"+runName, func(t *testing.T) {
+				t.Parallel()
 
-			collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+				s := newTestStreamer(t, &localStore{root: dir})
 
-			stats := s.Stats()
-			if !tt.wantIssue {
-				assert.Empty(t, stats.ManifestIssues)
-				return
-			}
+				collect(t, func(out chan<- Segment) error { return run(s, out) })
 
-			require.Len(t, stats.ManifestIssues, 1)
-			require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-		})
+				issues := issuesOf(s).all()
+				if !tt.wantIssue {
+					assert.Empty(t, issues)
+					return
+				}
+
+				require.Len(t, issues, 1)
+				require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			})
+		}
 	}
 }
 
@@ -140,26 +145,30 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			writeBackup(t, dir, b)
 			s := newTestStreamer(t, &localStore{root: dir})
 
-			collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+			collect(t, func(out chan<- Segment) error {
+				return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
+			})
 
 			stats := s.Stats()
+			issues := issuesOf(s).all()
 			assert.Equal(t, tt.wantEmpty, stats.EmptyNamespaces)
 
-			issues := make([]string, 0, len(stats.ManifestIssues))
+			paths := make([]string, 0, len(issues))
 
-			for _, issue := range stats.ManifestIssues {
+			for _, issue := range issues {
 				require.ErrorIs(t, issue.Err, ErrNoQueryManifests)
-				issues = append(issues, issue.Path)
+				assert.Equal(t, QueryStream, issue.Stream)
+				paths = append(paths, issue.Path)
 			}
 
-			assert.ElementsMatch(t, tt.wantIssues, issues)
+			assert.ElementsMatch(t, tt.wantIssues, paths)
 		})
 	}
 }
 
-// A sample does not list the manifests in full, so it cannot tell a namespace
-// without them.
-func TestStreamSample_EmptyNamespacesAreNotDetermined(t *testing.T) {
+// A sample counts the records of every manifest, which lists them in full, so
+// it tells a namespace without query stream manifests as a full run does.
+func TestStreamSample_EmptyNamespacesAreDetermined(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 0, 0, 1, 1)
@@ -169,9 +178,13 @@ func TestStreamSample_EmptyNamespacesAreNotDetermined(t *testing.T) {
 	writeBackup(t, dir, b)
 	s := newTestStreamer(t, &localStore{root: dir})
 
-	collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out) })
+	collect(t, func(out chan<- Segment) error {
+		return s.StreamSample(t.Context(), 10, false, out, Handlers{Issue: issuesOf(s).handle})
+	})
 
 	stats := s.Stats()
-	assert.Empty(t, stats.EmptyNamespaces)
-	assert.Empty(t, stats.ManifestIssues)
+	issues := issuesOf(s).all()
+	assert.Equal(t, []string{testNS}, stats.EmptyNamespaces)
+	require.Len(t, issues, 1)
+	require.ErrorIs(t, issues[0].Err, ErrNoQueryManifests)
 }

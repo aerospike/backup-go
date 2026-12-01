@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -270,7 +271,7 @@ func TestReadCommit(t *testing.T) {
 	}
 }
 
-func TestReadCommit_Unreadable(t *testing.T) {
+func TestReadCommit_StorageFailure(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackup(testBackupID)
@@ -280,12 +281,11 @@ func TestReadCommit_Unreadable(t *testing.T) {
 		st.failOpen = failingOn(metadataFile)
 	})
 
-	got, err := s.readCommit(t.Context())
-	require.NoError(t, err)
-
-	assert.Equal(t, CommitUnreadable, got.State)
-	require.ErrorIs(t, got.Err, errStorage)
-	require.ErrorIs(t, got.Refusal(false), ErrCommitUnreadable)
+	// A record the storage fails to serve is not one a restore refuses: the
+	// backup cannot be read.
+	_, err := s.readCommit(t.Context())
+	require.ErrorIs(t, err, errStorage)
+	require.ErrorIs(t, err, errclass.ErrStorage)
 }
 
 func TestReadCommit_CanceledContext(t *testing.T) {
@@ -373,10 +373,11 @@ func TestCommitRecordRefusal(t *testing.T) {
 			wantFuzzy:  ErrCommitCorrupt,
 		},
 		{
-			name:       "unreadable",
-			give:       CommitRecord{State: CommitUnreadable, Err: errBroken},
-			wantStrict: ErrCommitUnreadable,
-			wantFuzzy:  ErrCommitUnreadable,
+			// Nothing tells a record that was not read a restore would start.
+			name:       "not read",
+			give:       CommitRecord{},
+			wantStrict: errclass.ErrInvalidConfig,
+			wantFuzzy:  errclass.ErrInvalidConfig,
 		},
 	}
 
@@ -402,7 +403,6 @@ func TestCommitStateString(t *testing.T) {
 
 	assert.Equal(t, "present", CommitPresent.String())
 	assert.Equal(t, "absent", CommitAbsent.String())
-	assert.Equal(t, "unreadable", CommitUnreadable.String())
 	assert.Equal(t, "corrupt", CommitCorrupt.String())
 	assert.Equal(t, "unknown", CommitState(0).String())
 }

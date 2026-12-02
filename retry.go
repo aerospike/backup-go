@@ -24,9 +24,7 @@ import (
 	"github.com/aerospike/backup-go/pkg/asinfo"
 )
 
-// nonRetryableClasses are the error classes of input the library rejects,
-// which no attempt changes. ErrNotFound is not among them, as it also reports
-// a cluster without a reachable node.
+// nonRetryableClasses are the error classes of input the library rejects, which no attempt changes.
 var nonRetryableClasses = []error{
 	errclass.ErrInvalidConfig,
 	errclass.ErrCorruptData,
@@ -34,14 +32,9 @@ var nonRetryableClasses = []error{
 }
 
 // permanentResultCodes are the Aerospike result codes of a request or a record
-// the cluster refuses the same way on every attempt. PARAMETER_ERROR also
-// covers a malformed info payload, an unknown info command and a filter
-// expression the server cannot parse. Codes that also report a passing state
-// are not among them: FAIL_FORBIDDEN, which the server answers while a command
-// waits for the principal, and INVALID_NAMESPACE, which the client reports
-// while its partition map is empty.
+// the cluster refuses the same way on every attempt.
 var permanentResultCodes = []atypes.ResultCode{
-	atypes.PARAMETER_ERROR,
+	atypes.PARAMETER_ERROR, // covers a malformed info payload and an unknown info command
 	atypes.BIN_TYPE_ERROR,
 	atypes.RECORD_TOO_BIG,
 	atypes.KEY_MISMATCH,
@@ -67,25 +60,7 @@ func RetryableAerospike(err error) bool {
 	})
 }
 
-// RetryableS3 reports whether another attempt of a failed S3 request could come
-// out differently, for use as the ShouldRetry of the policy passed to the S3
-// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
-// request targets is gone, though a new backup attempt starts another upload.
-func RetryableS3(err error) bool {
-	respErr, ok := errors.AsType[httpStatusError](err)
-
-	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
-}
-
-// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
-type httpStatusError interface {
-	error
-	HTTPStatusCode() int
-}
-
-// resultCodes returns the Aerospike result code of each failure err joins, such
-// as the records of a batch write, so that one passing failure among them keeps
-// the batch retryable.
+// resultCodes returns the Aerospike result code of each failure err joins.
 func resultCodes(err error) []atypes.ResultCode {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		errs := joined.Unwrap()
@@ -103,4 +78,20 @@ func resultCodes(err error) []atypes.ResultCode {
 	}
 
 	return nil
+}
+
+// RetryableS3 reports whether another attempt of a failed S3 request could come
+// out differently, for use as the ShouldRetry of the policy passed to the S3
+// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
+// request targets is gone, though a new backup attempt starts another upload.
+func RetryableS3(err error) bool {
+	respErr, ok := errors.AsType[httpStatusError](err)
+
+	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
+}
+
+// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
+type httpStatusError interface {
+	error
+	HTTPStatusCode() int
 }

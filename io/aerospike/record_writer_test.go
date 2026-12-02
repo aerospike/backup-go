@@ -177,6 +177,7 @@ func TestSingleRecordWriterRetry(t *testing.T) {
 	err = writer.close()
 	require.NoError(t, err)
 	require.Equal(t, 1, int(stats.GetRecordsInserted()))
+	require.Equal(t, uint64(2), stats.GetRetryPolicyAttempts())
 
 	mockDBWriter.AssertExpectations(t)
 }
@@ -227,6 +228,7 @@ func TestBatchRecordWriterRetry(t *testing.T) {
 	err = writer.close()
 	require.NoError(t, err)
 	require.Equal(t, 1, int(stats.GetRecordsInserted()))
+	require.Equal(t, uint64(2), stats.GetRetryPolicyAttempts())
 
 	mockDBWriter.AssertExpectations(t)
 }

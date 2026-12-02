@@ -130,7 +130,7 @@ func (rw *batchRecordWriter) flushBuffer() error {
 
 	bufferSize := len(rw.operationBuffer)
 
-	err := rw.retryPolicy.Do(rw.ctx,
+	err := retryWrite(rw.ctx, rw.retryPolicy, rw.stats,
 		func() error {
 			rw.logger.Debug("attempting batch operation",
 				slog.Int("bufferSize", len(rw.operationBuffer)),
@@ -159,17 +159,12 @@ func (rw *batchRecordWriter) flushBuffer() error {
 				)
 
 				return opErr
-			case shouldRetry(aerr):
-				rw.logger.Debug("retryable error occurred",
+			default:
+				rw.logger.Debug("batch attempt failed",
 					slog.Any("error", aerr),
 					slog.Int("remainingOperations", len(rw.operationBuffer)),
 				)
-				rw.stats.IncrRetryPolicyAttempts()
 
-				return aerr
-			default:
-				// Retry on unknown errors.
-				rw.logger.Warn("retrying unknown error", slog.Any("error", aerr))
 				return aerr
 			}
 		},
@@ -214,9 +209,8 @@ func (rw *batchRecordWriter) processOperationResult(op a.BatchRecordIfc) bool {
 		atypes.BIN_NOT_FOUND,
 		atypes.KEY_NOT_FOUND_ERROR:
 		// Without ignoreRecordError, a rejected record must fail the restore.
-		// It stays in the buffer and is retried on purpose, the same way as in
-		// singleRecordWriter, so its error is returned once the retry policy
-		// is exhausted.
+		// It stays in the buffer and its error is returned, so the retry
+		// policy decides whether it is sent again.
 		if !rw.ignoreRecordError {
 			return true
 		}

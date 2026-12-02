@@ -86,6 +86,10 @@ func TestRetryableAerospike(t *testing.T) {
 			err:  asFailure(atypes.INVALID_NAMESPACE),
 			want: true,
 		},
+		"a request over the user's rate quota is retried": {
+			err:  asFailure(atypes.QUOTA_EXCEEDED),
+			want: true,
+		},
 		"a failure an inner retry loop ruled out is retried by the loop around it": {
 			err:  fmt.Errorf("failed after 1 attempt(s): %w: %w", models.ErrNotRetryable, errNoSuchUpload),
 			want: true,
@@ -100,6 +104,18 @@ func TestRetryableAerospike(t *testing.T) {
 		},
 		"a record too big is not retried": {
 			err:  asError(atypes.RECORD_TOO_BIG),
+			want: false,
+		},
+		"a request the user has no role for is not retried": {
+			err:  asFailure(atypes.ROLE_VIOLATION),
+			want: false,
+		},
+		"a request on a connection that never logged in is not retried": {
+			err:  asFailure(atypes.NOT_AUTHENTICATED),
+			want: false,
+		},
+		"a request from an address the user may not connect from is not retried": {
+			err:  asFailure(atypes.NOT_WHITELISTED),
 			want: false,
 		},
 		"a batch whose records all fail permanently is not retried": {

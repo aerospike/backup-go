@@ -34,17 +34,21 @@ var nonRetryableClasses = []error{
 }
 
 // permanentResultCodes are the Aerospike result codes of a request or a record
-// the cluster refuses the same way on every attempt. A filter expression the
-// server cannot parse arrives as PARAMETER_ERROR. Codes that also report a
-// passing state are not among them: FAIL_FORBIDDEN, which the server answers
-// while a command waits for the principal, and INVALID_NAMESPACE, which the
-// client reports while its partition map is empty.
+// the cluster refuses the same way on every attempt. PARAMETER_ERROR also
+// covers a malformed info payload, an unknown info command and a filter
+// expression the server cannot parse. Codes that also report a passing state
+// are not among them: FAIL_FORBIDDEN, which the server answers while a command
+// waits for the principal, and INVALID_NAMESPACE, which the client reports
+// while its partition map is empty.
 var permanentResultCodes = []atypes.ResultCode{
 	atypes.PARAMETER_ERROR,
 	atypes.BIN_TYPE_ERROR,
 	atypes.RECORD_TOO_BIG,
 	atypes.KEY_MISMATCH,
 	atypes.BIN_NAME_TOO_LONG,
+	atypes.NOT_AUTHENTICATED,
+	atypes.ROLE_VIOLATION,
+	atypes.NOT_WHITELISTED,
 }
 
 // RetryableAerospike reports whether another attempt of a failed Aerospike

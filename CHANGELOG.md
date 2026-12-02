@@ -142,10 +142,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - `backup.RetryableAerospike` and `backup.RetryableS3` are ready-made `ShouldRetry` predicates.
   `RetryableAerospike` stops only on failures known to repeat: the `ErrInvalidConfig`,
   `ErrCorruptData` and `ErrUnsupported` classes, and the result codes `PARAMETER_ERROR`,
-  `BIN_TYPE_ERROR`, `RECORD_TOO_BIG`, `KEY_MISMATCH` and `BIN_NAME_TOO_LONG`, of every failure
-  in a joined error. Codes that also report a passing state, such as `FAIL_FORBIDDEN` and
-  `INVALID_NAMESPACE`, are retried. `RetryableS3` stops only on an S3 answer of 404, such as
-  `NoSuchUpload` or `NoSuchBucket`. (BKRS-572)
+  `BIN_TYPE_ERROR`, `RECORD_TOO_BIG`, `KEY_MISMATCH`, `BIN_NAME_TOO_LONG`, `NOT_AUTHENTICATED`,
+  `ROLE_VIOLATION` and `NOT_WHITELISTED`, of every failure in a joined error. Codes that also
+  report a passing state, such as `FAIL_FORBIDDEN` and `INVALID_NAMESPACE`, are retried.
+  `RetryableS3` stops only on an S3 answer of 404, such as `NoSuchUpload` or `NoSuchBucket`.
+  (BKRS-572)
 
 ### Changed
 

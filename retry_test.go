@@ -17,13 +17,16 @@ package backup
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/models"
 	"github.com/aerospike/backup-go/pkg/asinfo"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,9 +42,22 @@ func asError(code atypes.ResultCode) error {
 	return &a.AerospikeError{ResultCode: code}
 }
 
+// s3Failure builds a failed UploadPart the way the AWS SDK reports one.
+func s3Failure(status int, code string) error {
+	return &smithy.OperationError{
+		ServiceID:     "S3",
+		OperationName: "UploadPart",
+		Err: &awshttp.ResponseError{
+			ResponseError: &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+				Err:      &smithy.GenericAPIError{Code: code},
+			},
+		},
+	}
+}
+
 // errNoSuchUpload is how S3 answers a part uploaded to a multipart upload that was aborted.
-var errNoSuchUpload = fmt.Errorf("operation error S3: UploadPart: %w",
-	&smithy.GenericAPIError{Code: "NoSuchUpload", Message: "The specified multipart upload does not exist."})
+var errNoSuchUpload = s3Failure(http.StatusNotFound, "NoSuchUpload")
 
 func TestRetryable(t *testing.T) {
 	t.Parallel()
@@ -116,15 +132,19 @@ func TestRetryableS3(t *testing.T) {
 		want bool
 	}{
 		"a dropped connection is retried": {
-			err:  fmt.Errorf("%w: read: %w", ErrStorage, errors.New("connection reset by peer")),
+			err:  errors.New("read tcp: connection reset by peer"),
+			want: true,
+		},
+		"a refusal that may lift once credentials or permissions settle is retried": {
+			err:  s3Failure(http.StatusForbidden, "AccessDenied"),
 			want: true,
 		},
 		"a part of an aborted multipart upload is not retried": {
 			err:  errNoSuchUpload,
 			want: false,
 		},
-		"invalid config is not retried": {
-			err:  fmt.Errorf("wrapped: %w", ErrInvalidConfig),
+		"a part sent to a deleted bucket is not retried": {
+			err:  s3Failure(http.StatusNotFound, "NoSuchBucket"),
 			want: false,
 		},
 	}

@@ -139,13 +139,13 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   the new `models.ErrNotRetryable`. If `ShouldRetry` is nil, every error is retried as before.
   `asinfo.ResultCode` returns the Aerospike result code an error carries, so a predicate can
   match codes such as `PARAMETER_ERROR` instead of messages. (BKRS-572)
-- `backup.Retryable` and `backup.RetryableS3` are ready-made `ShouldRetry` predicates. They
-  stop only on failures known to repeat: the `ErrInvalidConfig`, `ErrCorruptData` and
-  `ErrUnsupported` classes, and the result codes `PARAMETER_ERROR`, `BIN_TYPE_ERROR`,
+- `backup.Retryable` and `backup.RetryableS3` are ready-made `ShouldRetry` predicates.
+  `Retryable` stops only on failures known to repeat: the `ErrInvalidConfig`, `ErrCorruptData`
+  and `ErrUnsupported` classes, and the result codes `PARAMETER_ERROR`, `BIN_TYPE_ERROR`,
   `RECORD_TOO_BIG`, `KEY_MISMATCH` and `BIN_NAME_TOO_LONG`, of every failure in a joined error.
   Codes that also report a passing state, such as `FAIL_FORBIDDEN` and `INVALID_NAMESPACE`, are
-  retried. `RetryableS3` also stops on `NoSuchUpload`, which every further part of an
-  aborted multipart upload gets. (BKRS-572)
+  retried. `RetryableS3` stops only on an S3 answer of 404, such as `NoSuchUpload` or
+  `NoSuchBucket`. (BKRS-572)
 
 ### Changed
 

@@ -16,12 +16,12 @@ package backup
 
 import (
 	"errors"
+	"net/http"
 	"slices"
 
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/pkg/asinfo"
-	"github.com/aws/smithy-go"
 )
 
 // nonRetryableClasses are the error classes of input the library rejects,
@@ -63,14 +63,20 @@ func Retryable(err error) bool {
 	})
 }
 
-// RetryableS3 is [Retryable] for one S3 request, for use as the ShouldRetry of
-// the policy passed to the S3 reader and writer. A multipart upload that no
-// longer exists fails every further part, though a new backup attempt starts
-// another upload.
+// RetryableS3 reports whether another attempt of a failed S3 request could come
+// out differently, for use as the ShouldRetry of the policy passed to the S3
+// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
+// request targets is gone, though a new backup attempt starts another upload.
 func RetryableS3(err error) bool {
-	apiErr, ok := errors.AsType[smithy.APIError](err)
+	respErr, ok := errors.AsType[httpStatusError](err)
 
-	return Retryable(err) && (!ok || apiErr.ErrorCode() != "NoSuchUpload")
+	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
+}
+
+// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
+type httpStatusError interface {
+	error
+	HTTPStatusCode() int
 }
 
 // resultCodes returns the Aerospike result code of each failure err joins, such

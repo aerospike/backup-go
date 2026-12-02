@@ -103,7 +103,7 @@ var streams = []Stream{QueryStream, ChangeStream}
 // ErrNoQueryManifests is reported for a namespace a restore finds no query
 // stream manifest for. The server takes that for a backup id that does not
 // exist and fails the restore, unless the backup is an incremental one of a
-// backup-ids list.
+// backup-ids list or its complete commit record names the namespace.
 var ErrNoQueryManifests = fmt.Errorf("%w: namespace has no query stream manifest", errclass.ErrNotFound)
 
 // ErrManifestUnusable is returned for a manifest that cannot be turned into a

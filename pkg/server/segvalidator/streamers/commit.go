@@ -166,6 +166,14 @@ func (c *CommitRecord) Fuzzy() bool {
 	return c.State == CommitPresent && c.AchievedConsistency == ConsistencyFuzzy
 }
 
+// provesEmpty reports whether the record proves the coordinates of a
+// namespace: it is complete and names that namespace. The server restores such
+// a namespace without a single query stream manifest as an empty backup, which
+// is what a full backup of a namespace that held no records looks like.
+func (c *CommitRecord) provesEmpty(namespace string) bool {
+	return c.State == CommitPresent && c.Status == StatusComplete && c.Namespace == namespace
+}
+
 // Refusal returns why a restore of the backup would refuse to start, or nil
 // when it would start. strict is what a restore with restore-policy strict
 // does, which also refuses a backup that is not shown to be strict.

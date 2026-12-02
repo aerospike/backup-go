@@ -59,7 +59,7 @@ func s3Failure(status int, code string) error {
 // errNoSuchUpload is how S3 answers a part uploaded to a multipart upload that was aborted.
 var errNoSuchUpload = s3Failure(http.StatusNotFound, "NoSuchUpload")
 
-func TestRetryable(t *testing.T) {
+func TestRetryableAerospike(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -119,7 +119,7 @@ func TestRetryable(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, Retryable(tt.err))
+			require.Equal(t, tt.want, RetryableAerospike(tt.err))
 		})
 	}
 }

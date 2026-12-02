@@ -47,11 +47,11 @@ var permanentResultCodes = []atypes.ResultCode{
 	atypes.BIN_NAME_TOO_LONG,
 }
 
-// Retryable reports whether another attempt of a failed operation could come
-// out differently, for use as [models.RetryPolicy.ShouldRetry]. Only failures
-// known to repeat are ruled out: a needless retry costs time, while a skipped
-// one fails the job.
-func Retryable(err error) bool {
+// RetryableAerospike reports whether another attempt of a failed Aerospike
+// operation could come out differently, for use as
+// [models.RetryPolicy.ShouldRetry]. Only failures known to repeat are ruled
+// out: a needless retry costs time, while a skipped one fails the job.
+func RetryableAerospike(err error) bool {
 	if slices.ContainsFunc(nonRetryableClasses, func(class error) bool { return errors.Is(err, class) }) {
 		return false
 	}

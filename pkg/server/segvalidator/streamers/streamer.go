@@ -499,11 +499,14 @@ func (s *Streamer) streamAll(ctx context.Context, out chan<- Segment) error {
 // query stream manifest for: the ones the storage holds, and the one the commit
 // record names, which may be missing from the storage altogether.
 //
-// The server tells a backup that captured nothing from wrong coordinates only
-// for an incremental backup restored as part of a backup-ids list. Restoring
-// any other backup, a namespace without a single manifest whose name it reads
-// fails the restore, which is a problem of the backup. Of an incremental
-// backup it is only reported, because a list restores it.
+// The server restores a namespace without a single manifest as an empty backup
+// when the coordinates are proven: the commit record is complete and names that
+// namespace, as it does for a full backup of an empty namespace. It also
+// restores an incremental backup that captured nothing as part of a backup-ids
+// list. Restoring any other backup, a namespace without a single manifest whose
+// name it reads fails the restore, which is a problem of the backup. Of an
+// incremental backup, or of the namespace a complete commit record names, it is
+// only reported, because a restore takes it.
 func (s *Streamer) checkEmptyNamespaces(namespaces []string) {
 	commit := s.stats.commitRecord()
 
@@ -528,6 +531,10 @@ func (s *Streamer) checkEmptyNamespaces(namespaces []string) {
 	}
 
 	for _, namespace := range empty {
+		if commit.provesEmpty(namespace) {
+			continue
+		}
+
 		s.reportIssue(QueryStream, namespace, s.queryManifestDir(namespace),
 			fmt.Errorf("%w: %s", ErrNoQueryManifests, namespace))
 	}

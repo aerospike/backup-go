@@ -87,7 +87,8 @@ func TestStreaming_PartitionWithTooManyManifests(t *testing.T) {
 }
 
 // A namespace a restore finds no query stream manifest for fails the restore,
-// unless the backup is incremental and so restorable as part of a list.
+// unless the backup is incremental and so restorable as part of a list, or its
+// complete commit record names the namespace and so proves it an empty backup.
 func TestStreamAll_EmptyNamespaces(t *testing.T) {
 	t.Parallel()
 
@@ -111,6 +112,11 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			name:       "full backup of a namespace without query manifests",
 			giveCommit: commitBody(testNS, BackupTypeFull),
 			wantEmpty:  []string{testNS},
+		},
+		{
+			name:       "full backup without a status, of a namespace without query manifests",
+			giveCommit: []byte(`{"namespace":"` + testNS + `","backup_type":"full"}`),
+			wantEmpty:  []string{testNS},
 			wantIssues: []string{queryDir(testNS)},
 		},
 		{
@@ -123,7 +129,12 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			giveCommit:    commitBody(testOtherNS, BackupTypeFull),
 			givePartition: 1,
 			wantEmpty:     []string{testOtherNS},
-			wantIssues:    []string{queryDir(testOtherNS)},
+		},
+		{
+			name:       "commit record naming another namespace than the one without query manifests",
+			giveCommit: commitBody(testOtherNS, BackupTypeFull),
+			wantEmpty:  []string{testOtherNS, testNS},
+			wantIssues: []string{queryDir(testNS)},
 		},
 		{
 			name:       "no commit record",
@@ -171,20 +182,51 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 func TestStreamSample_EmptyNamespacesAreDetermined(t *testing.T) {
 	t.Parallel()
 
-	b := newTestBackupTree(t, 0, 0, 1, 1)
-	b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
+	tests := []struct {
+		name       string
+		giveCommit []byte
+		wantEmpty  []string
+		wantIssue  bool
+	}{
+		{
+			name:       "commit record naming the namespace",
+			giveCommit: commitBody(testNS, BackupTypeFull),
+			wantEmpty:  []string{testNS},
+		},
+		{
+			name:       "commit record naming another namespace",
+			giveCommit: commitBody(testOtherNS, BackupTypeFull),
+			wantEmpty:  []string{testOtherNS, testNS},
+			wantIssue:  true,
+		},
+	}
 
-	dir := t.TempDir()
-	writeBackup(t, dir, b)
-	s := newTestStreamer(t, &localStore{root: dir})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	collect(t, func(out chan<- Segment) error {
-		return s.StreamSample(t.Context(), 10, false, out, Handlers{Issue: issuesOf(s).handle})
-	})
+			b := newTestBackupTree(t, 0, 0, 1, 1)
+			b.put(testMetadataPath, tt.giveCommit)
 
-	stats := s.Stats()
-	issues := issuesOf(s).all()
-	assert.Equal(t, []string{testNS}, stats.EmptyNamespaces)
-	require.Len(t, issues, 1)
-	require.ErrorIs(t, issues[0].Err, ErrNoQueryManifests)
+			dir := t.TempDir()
+			writeBackup(t, dir, b)
+			s := newTestStreamer(t, &localStore{root: dir})
+
+			collect(t, func(out chan<- Segment) error {
+				return s.StreamSample(t.Context(), 10, false, out, Handlers{Issue: issuesOf(s).handle})
+			})
+
+			stats := s.Stats()
+			issues := issuesOf(s).all()
+			assert.Equal(t, tt.wantEmpty, stats.EmptyNamespaces)
+
+			if !tt.wantIssue {
+				assert.Empty(t, issues)
+				return
+			}
+
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrNoQueryManifests)
+		})
+	}
 }

@@ -383,6 +383,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - `pkg/server/segvalidator` trimmed the spaces around the name of a segment a manifest records,
   and so could check another object than the one a restore reads. The name is now used as it
   is recorded. (BKRS-573)
+- `pkg/server/segvalidator` failed a full backup of an empty namespace with
+  `streamers.ErrNoQueryManifests`, although the server restores it as an empty backup. A
+  namespace without query stream manifests is no longer reported when the backup's complete
+  commit record names it; it is still listed in `models.ValidationReport.EmptyNamespaces`.
+  (BKRS-574)
 
 ## [0.13.0] - 2026-11-03
 

@@ -643,8 +643,8 @@ func totalSegments(streamed *streamers.Stats) int64 {
 // namespace, no manifest and no segment, and no commit record naming a
 // namespace. That is what a backup id nothing was ever written under looks
 // like, and it is the one thing a report cannot describe. A commit record
-// naming a namespace the storage does not hold is a backup a restore refuses,
-// which the report does describe.
+// naming a namespace the storage does not hold is a backup a restore takes for
+// an empty one, which the report does describe.
 func foundNothing(checked int64, streamed *streamers.Stats) bool {
 	return checked == 0 &&
 		streamed.Namespaces == 0 &&

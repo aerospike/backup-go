@@ -85,7 +85,7 @@ func (rw *singleRecordWriter) writeRecord(record *models.Record) error {
 }
 
 func (rw *singleRecordWriter) executeWrite(writePolicy *a.WritePolicy, record *models.Record) error {
-	return rw.retryPolicy.Do(rw.ctx, func() error {
+	return retryWrite(rw.ctx, rw.retryPolicy, rw.stats, func() error {
 		aerr := rw.asc.Put(writePolicy, record.Key, record.Bins)
 
 		if aerr != nil && aerr.IsInDoubt() {
@@ -108,13 +108,9 @@ func (rw *singleRecordWriter) executeWrite(writePolicy *a.WritePolicy, record *m
 			rw.stats.IncrRecordsIgnored()
 
 			return nil
-		case shouldRetry(aerr):
-			rw.stats.IncrRetryPolicyAttempts()
-
-			return aerr
 		default:
-			// Retry on unknown errors.
-			rw.logger.Warn("retrying unknown error", slog.Any("error", aerr))
+			rw.logger.Debug("write attempt failed", slog.Any("error", aerr))
+
 			return aerr
 		}
 	})

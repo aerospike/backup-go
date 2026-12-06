@@ -170,7 +170,7 @@ func TestWithChecksum(t *testing.T) {
 func TestWithRetryPolicy(t *testing.T) {
 	t.Parallel()
 	opts := &Options{}
-	policy := models.NewRetryPolicy(100*time.Millisecond, 2.0, 3)
+	policy := models.NewRetryPolicy(100*time.Millisecond, 2.0, 3, nil)
 	WithRetryPolicy(policy)(opts)
 
 	assert.Equal(t, policy, opts.RetryPolicy)

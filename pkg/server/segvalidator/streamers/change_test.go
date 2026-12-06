@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aerospike/backup-go/pkg/server/internal/manifestname"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,47 +41,47 @@ func TestParseChangeManifest(t *testing.T) {
 	longNode := strings.Repeat("A", maxChangeNodeIDLen)
 
 	tests := []struct {
-		name        string
-		give        string
-		wantNode    string
-		wantCapture changeCapture
-		wantOK      bool
+		name     string
+		give     string
+		wantNode string
+		wantName manifestname.Name
+		wantOK   bool
 	}{
 		{
-			name:        "name the server writes",
-			give:        testChangeManifestDir + "7-0001811970100-00a1b2.json",
-			wantNode:    testNode,
-			wantCapture: changeCapture{regime: 7, timestamp: 1811970100},
-			wantOK:      true,
+			name:     "name the server writes",
+			give:     testChangeManifestDir + "7-0001811970100-00a1b2.json",
+			wantNode: testNode,
+			wantName: manifestname.Name{Regime: 7, Timestamp: 1811970100},
+			wantOK:   true,
 		},
 		{
 			// The separator after the timestamp is no conversion.
-			name:        "nothing after the timestamp",
-			give:        testChangeManifestDir + "7-12.json",
-			wantNode:    testNode,
-			wantCapture: changeCapture{regime: 7, timestamp: 12},
-			wantOK:      true,
+			name:     "nothing after the timestamp",
+			give:     testChangeManifestDir + "7-12.json",
+			wantNode: testNode,
+			wantName: manifestname.Name{Regime: 7, Timestamp: 12},
+			wantOK:   true,
 		},
 		{
-			name:        "regime wraps around an unsigned int",
-			give:        testChangeManifestDir + "4294967297-1-0.json",
-			wantNode:    testNode,
-			wantCapture: changeCapture{regime: 1, timestamp: 1},
-			wantOK:      true,
+			name:     "regime wraps around an unsigned int",
+			give:     testChangeManifestDir + "4294967297-1-0.json",
+			wantNode: testNode,
+			wantName: manifestname.Name{Regime: 1, Timestamp: 1},
+			wantOK:   true,
 		},
 		{
-			name:        "regime saturates",
-			give:        testChangeManifestDir + "99999999999999999999-1-0.json",
-			wantNode:    testNode,
-			wantCapture: changeCapture{regime: math.MaxUint32, timestamp: 1},
-			wantOK:      true,
+			name:     "regime saturates",
+			give:     testChangeManifestDir + "99999999999999999999-1-0.json",
+			wantNode: testNode,
+			wantName: manifestname.Name{Regime: math.MaxUint32, Timestamp: 1},
+			wantOK:   true,
 		},
 		{
-			name:        "longest node id",
-			give:        testBackupID + "/ns/" + testNS + "/change-stream/" + longNode + "/manifest/1-2-3.json",
-			wantNode:    longNode,
-			wantCapture: changeCapture{regime: 1, timestamp: 2},
-			wantOK:      true,
+			name:     "longest node id",
+			give:     testBackupID + "/ns/" + testNS + "/change-stream/" + longNode + "/manifest/1-2-3.json",
+			wantNode: longNode,
+			wantName: manifestname.Name{Regime: 1, Timestamp: 2},
+			wantOK:   true,
 		},
 		{
 			name: "node id too long",
@@ -120,36 +121,11 @@ func TestParseChangeManifest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			node, capture, ok := parseChangeManifest(tt.give)
+			node, name, ok := parseChangeManifest(tt.give)
 
 			assert.Equal(t, tt.wantOK, ok)
 			assert.Equal(t, tt.wantNode, node)
-			assert.Equal(t, tt.wantCapture, capture)
-		})
-	}
-}
-
-func TestChangeCaptureNewer(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		give  changeCapture
-		other changeCapture
-		want  bool
-	}{
-		{name: "higher regime", give: changeCapture{regime: 2}, other: changeCapture{regime: 1, timestamp: 9}, want: true},
-		{name: "lower regime", give: changeCapture{regime: 1, timestamp: 9}, other: changeCapture{regime: 2}},
-		{name: "later in the same regime", give: changeCapture{regime: 1, timestamp: 2}, other: changeCapture{regime: 1, timestamp: 1}, want: true},
-		{name: "earlier in the same regime", give: changeCapture{regime: 1, timestamp: 1}, other: changeCapture{regime: 1, timestamp: 2}},
-		{name: "same capture", give: changeCapture{regime: 1, timestamp: 1}, other: changeCapture{regime: 1, timestamp: 1}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assert.Equal(t, tt.want, tt.give.newer(tt.other))
+			assert.Equal(t, tt.wantName, name)
 		})
 	}
 }
@@ -177,7 +153,7 @@ func changeNodeWithHistory(b *testBackup) (newest, old []string) {
 
 		b.put(segPath, body)
 		b.put(path.Join(root, manifestDir, fmt.Sprintf(testChangeManifestName, m.regime, m.timestamp, i)),
-			testManifest(testNS, -1, []testSegment{{name: segPath, size: int64(len(body))}}))
+			testManifest(-1, []testSegment{{name: segPath, size: int64(len(body))}}))
 
 		if m.newest {
 			newest = append(newest, segPath)
@@ -202,7 +178,7 @@ func TestStreamAll_ChangeStreamIsReadFromTheNewestManifest(t *testing.T) {
 			t.Parallel()
 
 			s := newTestStreamer(t, tc.store)
-			segments := collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+			segments := collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out, Handlers{}) })
 
 			var recorded, unrecorded []string
 
@@ -225,7 +201,7 @@ func TestStreamAll_ChangeStreamIsReadFromTheNewestManifest(t *testing.T) {
 			assert.EqualValues(t, 4, stats.ManifestsFound)
 			assert.EqualValues(t, 2, stats.ManifestsRead)
 			assert.EqualValues(t, 2, stats.ManifestsSuperseded)
-			assert.Zero(t, stats.ManifestsFailed)
+			assert.Zero(t, stats.ManifestIssues)
 		})
 	}
 }
@@ -242,7 +218,7 @@ func TestStreamSample_ChangeStreamIsSampledFromTheNewestManifest(t *testing.T) {
 
 			s := newTestStreamer(t, tc.store)
 			segments := collect(t, func(out chan<- Segment) error {
-				return s.StreamSample(t.Context(), 10, out)
+				return s.StreamSample(t.Context(), 10, false, out, Handlers{})
 			})
 
 			assert.Equal(t, newest, paths(segments))
@@ -260,7 +236,7 @@ func TestStreaming_ChangeManifestTheServerSkipsIsReported(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 1, 1, 1, 1)
-	b.put(testChangeManifestDir+"broken.json", testManifest(testNS, -1, nil))
+	b.put(testChangeManifestDir+"broken.json", testManifest(-1, nil))
 
 	for name, run := range streamRuns(t.Context(), 10) {
 		t.Run(name, func(t *testing.T) {
@@ -272,35 +248,43 @@ func TestStreaming_ChangeManifestTheServerSkipsIsReported(t *testing.T) {
 
 			collect(t, func(out chan<- Segment) error { return run(s, out) })
 
-			stats := s.Stats()
-			require.Len(t, stats.ManifestIssues, 1)
-			require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-			assert.Equal(t, testChangeManifestDir+"broken.json", stats.ManifestIssues[0].Path)
+			issues := issuesOf(s).all()
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			assert.Equal(t, testChangeManifestDir+"broken.json", issues[0].Path)
 		})
 	}
 }
 
 // The server restores the change streams of a bounded number of nodes, which
 // are counted by the manifests a restore reads.
-func TestStreamAll_TooManyChangeStreamNodes(t *testing.T) {
+func TestStreaming_TooManyChangeStreamNodes(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes + 1 {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
-	s := newTestStreamer(t, &localStore{root: root})
 
-	collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+	// A sampled run checks every node too, and reports the issue once.
+	for runName, run := range streamRuns(t.Context(), 1) {
+		t.Run(runName, func(t *testing.T) {
+			t.Parallel()
 
-	stats := s.Stats()
-	require.Len(t, stats.ManifestIssues, 1)
-	require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-	assert.Equal(t, streamRoot(testBackupID, testNS, ChangeStream), stats.ManifestIssues[0].Path)
+			s := newTestStreamer(t, &localStore{root: root})
+
+			collect(t, func(out chan<- Segment) error { return run(s, out) })
+
+			issues := issuesOf(s).all()
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			assert.Equal(t, streamRoot(testBackupID, testNS, ChangeStream), issues[0].Path)
+		})
+	}
 }
 
 // A node holding no manifest whose name the server reads has no change stream
@@ -311,41 +295,43 @@ func TestStreamAll_NodeWithoutAReadableManifestIsNotCounted(t *testing.T) {
 	b := newTestBackupTree(t, 1, 1, 0, 0)
 
 	for n := range maxChangeNodes {
-		b.changeNode(testNS, fmt.Sprintf("BB951D8A16D%04X", n), 0)
+		b.changeNode(fmt.Sprintf("BB951D8A16D%04X", n), 0)
 	}
 
 	strayNode := path.Join(testBackupID, namespacesDir, testNS, string(ChangeStream), "BB951D8A16DFFFF")
-	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(testNS, -1, nil))
+	b.put(path.Join(strayNode, manifestDir, "broken.json"), testManifest(-1, nil))
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
 	s := newTestStreamer(t, &localStore{root: root})
 
-	collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+	collect(t, func(out chan<- Segment) error {
+		return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
+	})
 
-	stats := s.Stats()
-	require.Len(t, stats.ManifestIssues, 1)
-	assert.Equal(t, path.Join(strayNode, manifestDir, "broken.json"), stats.ManifestIssues[0].Path)
+	issues := issuesOf(s).all()
+	require.Len(t, issues, 1)
+	assert.Equal(t, path.Join(strayNode, manifestDir, "broken.json"), issues[0].Path)
 }
 
-// A sample bounds the listing of a change stream like any other, and picks the
-// newest of the manifests it looked at.
-func TestStreamSample_ChangeManifestListingIsBounded(t *testing.T) {
+// The scan limit does not bound the listing of a change stream: the node is
+// listed in full, and the sample is drawn from its newest manifest alone.
+func TestStreamSample_ChangeManifestListingIsNotBounded(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBackup(testBackupID)
-	changeNodeWithHistory(b)
+	newest, _ := changeNodeWithHistory(b)
 
 	root := t.TempDir()
 	writeBackup(t, root, b)
 	s := newTestStreamer(t, &localStore{root: root}, WithScanLimit(1))
 
-	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out) })
+	segments := collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, false, out, Handlers{}) })
 
-	assert.Len(t, segments, 1)
+	assert.Equal(t, newest, paths(segments))
 
 	stats := s.Stats()
-	assert.EqualValues(t, 1, stats.ManifestsFound)
+	assert.EqualValues(t, 3, stats.ManifestsFound)
 	assert.EqualValues(t, 1, stats.ManifestsRead)
-	assert.Zero(t, stats.ManifestsSuperseded)
+	assert.EqualValues(t, 2, stats.ManifestsSuperseded)
 }

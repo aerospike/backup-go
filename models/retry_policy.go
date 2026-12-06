@@ -28,32 +28,49 @@ import (
 // jitterPercent is the fraction of the calculated delay used as +-jitter.
 const jitterPercent = 0.1
 
+// ErrNotRetryable is wrapped by the error of [RetryPolicy.Do] when it stopped
+// before using up its attempts because [RetryPolicy.ShouldRetry] rejected the
+// error of an attempt. That error stays in the chain too.
+var ErrNotRetryable = errors.New("error is not retryable")
+
 // RetryPolicy defines the configuration for retry attempts in case of failures.
 type RetryPolicy struct {
 	// BaseTimeout is the initial delay between retry attempts.
 	BaseTimeout time.Duration
 
 	// Multiplier is used to increase the delay between subsequent retry attempts.
-	// The actual delay is calculated as: BaseTimeout * (Multiplier ^ attemptNumber)
+	// The delay before retry n, counted from 1, is BaseTimeout * Multiplier^(n-1),
+	// with +-10% jitter.
 	Multiplier float64
 
-	// MaxRetries is the maximum number of retry attempts that will be made.
+	// MaxRetries is the maximum number of retry attempts that will be made after
+	// the first attempt, so the operation runs at most MaxRetries+1 times.
 	// If set to 0, no retries will be performed.
 	MaxRetries uint
+
+	// ShouldRetry reports whether an error is worth another attempt. If it
+	// returns false, Do stops and returns an error wrapping both err and
+	// [ErrNotRetryable]. If nil, every error is retried. It must be safe for
+	// concurrent use.
+	ShouldRetry func(err error) bool `json:"-" yaml:"-"`
 }
 
 // NewRetryPolicy returns new configuration for retry attempts in case of failures.
-func NewRetryPolicy(baseTimeout time.Duration, multiplier float64, maxRetries uint) *RetryPolicy {
+// A nil shouldRetry retries every error, see [RetryPolicy.ShouldRetry].
+func NewRetryPolicy(
+	baseTimeout time.Duration, multiplier float64, maxRetries uint, shouldRetry func(err error) bool,
+) *RetryPolicy {
 	return &RetryPolicy{
 		BaseTimeout: baseTimeout,
 		Multiplier:  multiplier,
 		MaxRetries:  maxRetries,
+		ShouldRetry: shouldRetry,
 	}
 }
 
 // NewDefaultRetryPolicy returns a new RetryPolicy with default values.
 func NewDefaultRetryPolicy() *RetryPolicy {
-	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3)
+	return NewRetryPolicy(1000*time.Millisecond, 2.0, 3, nil)
 }
 
 // Validate checks retry policy values.
@@ -70,34 +87,46 @@ func (p *RetryPolicy) Validate() error {
 		return fmt.Errorf("%w: multiplier must be greater than or equal to 1", errclass.ErrInvalidConfig)
 	}
 
-	// MaxRetries validation removed - 0 is valid (means no retries)
-
 	return nil
 }
 
-// totalAttempts returns the total number of attempts (initial + retries).
-// Can be used to iterate over all attempts or logging.
+// totalAttempts returns the total number of attempts: the first one plus the
+// retries. A nil policy makes a single attempt.
 func (p *RetryPolicy) totalAttempts() uint {
-	if p == nil || p.MaxRetries == 0 {
+	if p == nil {
 		return 1
 	}
 
-	return p.MaxRetries
+	return p.MaxRetries + 1
 }
 
-// sleep waits for the calculated delay or until context is canceled.
-// Returns ctx.Err() if context was canceled, nil if sleep completed.
-func (p *RetryPolicy) sleep(ctx context.Context, attempt uint) error {
-	if p == nil {
-		return nil
+// shouldRetry reports whether err is worth another attempt. Without a
+// ShouldRetry predicate every error is.
+func (p *RetryPolicy) shouldRetry(err error) bool {
+	if p == nil || p.ShouldRetry == nil {
+		return true
 	}
 
-	duration := p.calculateDelay(attempt)
+	return p.ShouldRetry(err)
+}
+
+// wait blocks for the backoff that precedes the attempt: nothing before the
+// first one. Returns ctx.Err() if context is canceled before or during the wait.
+func (p *RetryPolicy) wait(ctx context.Context, attempt uint) error {
+	// Checked apart from the select below: with a zero delay both of its cases
+	// are ready, and select would pick one of them at random.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if attempt == 0 {
+		return nil
+	}
 
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(duration):
+	case <-time.After(p.calculateDelay(attempt - 1)):
 		return nil
 	}
 }
@@ -107,14 +136,16 @@ func (p *RetryPolicy) sleep(ctx context.Context, attempt uint) error {
 func (p *RetryPolicy) calculateDelay(attempt uint) time.Duration {
 	baseDelay := time.Duration(float64(p.BaseTimeout) * math.Pow(p.Multiplier, float64(attempt)))
 
-	jitter := p.calculateJitter(baseDelay)
+	jitter := retryJitter(baseDelay)
 	delay := max(baseDelay+jitter, 0)
 
 	return delay
 }
 
-// calculateJitter computes the jitter to prevent thundering herd.
-func (p *RetryPolicy) calculateJitter(baseDelay time.Duration) time.Duration {
+// retryJitter computes the jitter of a retry delay to prevent thundering herd.
+// It is a function, as it depends on the delay only, and is named after the
+// retry policy, its only user, to keep it apart in the models package.
+func retryJitter(baseDelay time.Duration) time.Duration {
 	jitterAmount := time.Duration(float64(baseDelay) * jitterPercent)
 
 	// A base delay of zero means the caller asked for immediate retries, so there
@@ -132,33 +163,31 @@ func (p *RetryPolicy) calculateJitter(baseDelay time.Duration) time.Duration {
 
 // Do executes the operation with automatic retry logic.
 // The operation is retried up to MaxRetries times with exponential backoff and jitter.
-// Returns operation error if all retries are exhausted.
+// Once all attempts are used up, it returns an error that wraps the error of
+// the last one. If ShouldRetry rejects the error of an attempt that has retries
+// left, it returns at once with an error that also wraps [ErrNotRetryable].
+// The operation is not executed if ctx is already canceled.
 func (p *RetryPolicy) Do(ctx context.Context, operation func() error) error {
-	if p == nil {
-		return operation()
-	}
-
 	var lastErr error
 
 	totalAttempts := p.totalAttempts()
 
 	for attempt := range totalAttempts {
-		// Execute operation.
+		// The operation may ignore ctx, so every attempt waits on it first.
+		if err := p.wait(ctx, attempt); err != nil {
+			// Show all errors if any.
+			return errors.Join(err, lastErr)
+		}
+
 		lastErr = operation()
 		if lastErr == nil {
-			// Success.
 			return nil
 		}
 
-		// If this was the last attempt, exit.
-		if attempt >= totalAttempts-1 {
-			break
-		}
-
-		// sleep before the next attempt. We check context only in sleep, not to slow down first operation.
-		if err := p.sleep(ctx, attempt); err != nil {
-			// Show all errors if any.
-			return errors.Join(err, lastErr)
+		// A done ctx is left to the next wait, so that a canceled Do fails the
+		// same way whatever the predicate says.
+		if attempt+1 < totalAttempts && ctx.Err() == nil && !p.shouldRetry(lastErr) {
+			return fmt.Errorf("failed after %d attempt(s): %w: %w", attempt+1, ErrNotRetryable, lastErr)
 		}
 	}
 

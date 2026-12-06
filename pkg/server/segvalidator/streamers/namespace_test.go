@@ -39,7 +39,7 @@ func commitBody(namespace, backupType string) []byte {
 
 // The server restores a partition from a bounded number of manifests and fails
 // the restore of a partition that has more.
-func TestStreamAll_PartitionWithTooManyManifests(t *testing.T) {
+func TestStreaming_PartitionWithTooManyManifests(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -52,37 +52,43 @@ func TestStreamAll_PartitionWithTooManyManifests(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		b := newTestBackupTree(t, 2, 1, 0, 0)
+		b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
 
-			b := newTestBackupTree(t, 2, 1, 0, 0)
-			b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
+		root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), manifestDir)
+		for i := range tt.giveExtra {
+			b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(0, nil))
+		}
 
-			root := path.Join(testBackupID, namespacesDir, testNS, string(QueryStream), manifestDir)
-			for i := range tt.giveExtra {
-				b.put(path.Join(root, fmt.Sprintf(testManifestName, 0, 0x100+i)), testManifest(testNS, 0, nil))
-			}
+		dir := t.TempDir()
+		writeBackup(t, dir, b)
 
-			dir := t.TempDir()
-			writeBackup(t, dir, b)
-			s := newTestStreamer(t, &localStore{root: dir})
+		// A sampled run checks every manifest too, and reports each issue
+		// once.
+		for runName, run := range streamRuns(t.Context(), 1) {
+			t.Run(tt.name+"/"+runName, func(t *testing.T) {
+				t.Parallel()
 
-			collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+				s := newTestStreamer(t, &localStore{root: dir})
 
-			stats := s.Stats()
-			if !tt.wantIssue {
-				assert.Empty(t, stats.ManifestIssues)
-				return
-			}
+				collect(t, func(out chan<- Segment) error { return run(s, out) })
 
-			require.Len(t, stats.ManifestIssues, 1)
-			require.ErrorIs(t, stats.ManifestIssues[0].Err, ErrManifestUnusable)
-		})
+				issues := issuesOf(s).all()
+				if !tt.wantIssue {
+					assert.Empty(t, issues)
+					return
+				}
+
+				require.Len(t, issues, 1)
+				require.ErrorIs(t, issues[0].Err, ErrManifestUnusable)
+			})
+		}
 	}
 }
 
 // A namespace a restore finds no query stream manifest for fails the restore,
-// unless the backup is incremental and so restorable as part of a list.
+// unless the backup is incremental and so restorable as part of a list, or its
+// complete commit record names the namespace and so proves it an empty backup.
 func TestStreamAll_EmptyNamespaces(t *testing.T) {
 	t.Parallel()
 
@@ -106,6 +112,11 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			name:       "full backup of a namespace without query manifests",
 			giveCommit: commitBody(testNS, BackupTypeFull),
 			wantEmpty:  []string{testNS},
+		},
+		{
+			name:       "full backup without a status, of a namespace without query manifests",
+			giveCommit: []byte(`{"namespace":"` + testNS + `","backup_type":"full"}`),
+			wantEmpty:  []string{testNS},
 			wantIssues: []string{queryDir(testNS)},
 		},
 		{
@@ -118,7 +129,12 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			giveCommit:    commitBody(testOtherNS, BackupTypeFull),
 			givePartition: 1,
 			wantEmpty:     []string{testOtherNS},
-			wantIssues:    []string{queryDir(testOtherNS)},
+		},
+		{
+			name:       "commit record naming another namespace than the one without query manifests",
+			giveCommit: commitBody(testOtherNS, BackupTypeFull),
+			wantEmpty:  []string{testOtherNS, testNS},
+			wantIssues: []string{queryDir(testNS)},
 		},
 		{
 			name:       "no commit record",
@@ -140,38 +156,77 @@ func TestStreamAll_EmptyNamespaces(t *testing.T) {
 			writeBackup(t, dir, b)
 			s := newTestStreamer(t, &localStore{root: dir})
 
-			collect(t, func(out chan<- Segment) error { return s.StreamAll(t.Context(), out) })
+			collect(t, func(out chan<- Segment) error {
+				return s.StreamAll(t.Context(), out, Handlers{Issue: issuesOf(s).handle})
+			})
 
 			stats := s.Stats()
+			issues := issuesOf(s).all()
 			assert.Equal(t, tt.wantEmpty, stats.EmptyNamespaces)
 
-			issues := make([]string, 0, len(stats.ManifestIssues))
+			paths := make([]string, 0, len(issues))
 
-			for _, issue := range stats.ManifestIssues {
+			for _, issue := range issues {
 				require.ErrorIs(t, issue.Err, ErrNoQueryManifests)
-				issues = append(issues, issue.Path)
+				assert.Equal(t, QueryStream, issue.Stream)
+				paths = append(paths, issue.Path)
 			}
 
-			assert.ElementsMatch(t, tt.wantIssues, issues)
+			assert.ElementsMatch(t, tt.wantIssues, paths)
 		})
 	}
 }
 
-// A sample does not list the manifests in full, so it cannot tell a namespace
-// without them.
-func TestStreamSample_EmptyNamespacesAreNotDetermined(t *testing.T) {
+// A sample counts the records of every manifest, which lists them in full, so
+// it tells a namespace without query stream manifests as a full run does.
+func TestStreamSample_EmptyNamespacesAreDetermined(t *testing.T) {
 	t.Parallel()
 
-	b := newTestBackupTree(t, 0, 0, 1, 1)
-	b.put(testMetadataPath, commitBody(testNS, BackupTypeFull))
+	tests := []struct {
+		name       string
+		giveCommit []byte
+		wantEmpty  []string
+		wantIssue  bool
+	}{
+		{
+			name:       "commit record naming the namespace",
+			giveCommit: commitBody(testNS, BackupTypeFull),
+			wantEmpty:  []string{testNS},
+		},
+		{
+			name:       "commit record naming another namespace",
+			giveCommit: commitBody(testOtherNS, BackupTypeFull),
+			wantEmpty:  []string{testOtherNS, testNS},
+			wantIssue:  true,
+		},
+	}
 
-	dir := t.TempDir()
-	writeBackup(t, dir, b)
-	s := newTestStreamer(t, &localStore{root: dir})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	collect(t, func(out chan<- Segment) error { return s.StreamSample(t.Context(), 10, out) })
+			b := newTestBackupTree(t, 0, 0, 1, 1)
+			b.put(testMetadataPath, tt.giveCommit)
 
-	stats := s.Stats()
-	assert.Empty(t, stats.EmptyNamespaces)
-	assert.Empty(t, stats.ManifestIssues)
+			dir := t.TempDir()
+			writeBackup(t, dir, b)
+			s := newTestStreamer(t, &localStore{root: dir})
+
+			collect(t, func(out chan<- Segment) error {
+				return s.StreamSample(t.Context(), 10, false, out, Handlers{Issue: issuesOf(s).handle})
+			})
+
+			stats := s.Stats()
+			issues := issuesOf(s).all()
+			assert.Equal(t, tt.wantEmpty, stats.EmptyNamespaces)
+
+			if !tt.wantIssue {
+				assert.Empty(t, issues)
+				return
+			}
+
+			require.Len(t, issues, 1)
+			require.ErrorIs(t, issues[0].Err, ErrNoQueryManifests)
+		})
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aerospike/backup-go/pkg/server/segvalidator/models"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/segment"
 	"github.com/aerospike/backup-go/pkg/server/segvalidator/streamers"
 	"github.com/stretchr/testify/assert"
@@ -76,13 +77,15 @@ func TestSegValidator_BlockTypeOfTheStream(t *testing.T) {
 			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
 			require.NoError(t, err)
 
+			issues := issuesOf(t, streamer)
+
 			if tt.wantErr == nil {
-				assert.False(t, report.Failed(), "issues: %v", report.Issues)
+				assert.False(t, report.Failed(), msgValidateIssues, issues)
 				return
 			}
 
-			require.Len(t, report.Issues, 1)
-			require.ErrorIs(t, report.Issues[0].Err, tt.wantErr)
+			require.Len(t, issues, 1)
+			assertIssueErr(t, &issues[0], tt.wantErr)
 			assert.EqualValues(t, 1, report.InvalidSegments)
 		})
 	}
@@ -176,15 +179,25 @@ func TestSegValidator_CommitRecord(t *testing.T) {
 			assert.Equal(t, tt.give.AchievedConsistency, commit.AchievedConsistency)
 			assert.Zero(t, report.InvalidSegments)
 
+			issues := issuesOf(t, streamer)
+
 			if tt.wantRefusal == nil {
 				require.NoError(t, commit.Refusal)
 				assert.False(t, report.Failed())
+				assert.Empty(t, issues, "a run that found nothing wrong writes nothing")
 
 				return
 			}
 
 			require.ErrorIs(t, commit.Refusal, tt.wantRefusal)
 			assert.True(t, report.Failed())
+
+			// The refusal is written out as the one issue of the backup.
+			require.Len(t, issues, 1)
+			assert.Equal(t, models.IssueKindCommit, issues[0].Kind)
+			assert.Equal(t, metadataPath, issues[0].CommitRecord)
+			assertIssueErr(t, &issues[0], tt.wantRefusal)
+			assert.EqualValues(t, 1, report.Issues)
 		})
 	}
 }
@@ -204,31 +217,61 @@ func TestSegValidator_SupersededManifestsAreReported(t *testing.T) {
 	assert.False(t, report.Failed())
 }
 
-// A commit record naming a namespace the storage does not hold is a backup a
-// restore refuses, which is reported rather than taken for a backup id that does
-// not exist.
+// A commit record naming a namespace the storage does not hold is described by
+// the report rather than taken for a backup id that does not exist. A complete
+// record proves the coordinates, so a restore takes the backup for an empty
+// one; a record without a status does not, and a restore fails.
 func TestSegValidator_CommitRecordWithoutData(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, stubBackupID), 0o750))
+	tests := []struct {
+		name         string
+		giveMetadata string
+		wantIssue    bool
+	}{
+		{
+			name:         "complete record",
+			giveMetadata: `{"status":"complete","namespace":"` + stubNS + `","backup_type":"full"}`,
+		},
+		{
+			name:         "record without a status",
+			giveMetadata: `{"namespace":"` + stubNS + `","backup_type":"full"}`,
+			wantIssue:    true,
+		},
+	}
 
-	metadata := `{"status":"complete","namespace":"` + stubNS + `","backup_type":"full"}`
-	require.NoError(t, os.WriteFile(filepath.Join(root, stubBackupID, "metadata.json"), []byte(metadata), 0o600))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	streamer, err := streamers.NewLocal(root, stubBackupID)
-	require.NoError(t, err)
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, stubBackupID), 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(root, stubBackupID, "metadata.json"),
+				[]byte(tt.giveMetadata), 0o600))
 
-	report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
-	require.NoError(t, err)
+			streamer, err := streamers.NewLocal(root, stubBackupID)
+			require.NoError(t, err)
 
-	assert.True(t, report.Failed())
-	assert.Equal(t, []string{stubNS}, report.EmptyNamespaces)
-	assert.Equal(t, streamers.BackupTypeFull, report.Commit.BackupType)
-	assert.Equal(t, stubNS, report.Commit.Namespace)
-	require.NoError(t, report.Commit.Refusal)
-	require.Len(t, report.Manifests.Issues, 1)
-	require.ErrorIs(t, report.Manifests.Issues[0].Err, streamers.ErrNoQueryManifests)
+			report, err := newTestSegValidator(t, streamer).Validate(t.Context(), CheckAll)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantIssue, report.Failed())
+			assert.Equal(t, []string{stubNS}, report.EmptyNamespaces)
+			assert.Equal(t, streamers.BackupTypeFull, report.Commit.BackupType)
+			assert.Equal(t, stubNS, report.Commit.Namespace)
+			require.NoError(t, report.Commit.Refusal)
+
+			issues := issuesOf(t, streamer)
+			if !tt.wantIssue {
+				assert.Empty(t, issues)
+				return
+			}
+
+			require.Len(t, issues, 1)
+			assert.Equal(t, models.IssueKindManifest, issues[0].Kind)
+			assertIssueErr(t, &issues[0], streamers.ErrNoQueryManifests)
+		})
+	}
 }
 
 // A backup id nothing was written under is not a backup at all.

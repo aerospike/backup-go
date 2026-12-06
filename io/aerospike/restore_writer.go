@@ -155,17 +155,20 @@ func isNilOrAcceptableError(err a.Error) bool {
 	return err == nil || err.Matches(atypes.GENERATION_ERROR, atypes.KEY_EXISTS_ERROR)
 }
 
-func shouldRetry(err a.Error) bool {
-	return err != nil && err.Matches(
-		atypes.NO_AVAILABLE_CONNECTIONS_TO_NODE,
-		atypes.TIMEOUT,
-		atypes.DEVICE_OVERLOAD,
-		atypes.NETWORK_ERROR,
-		atypes.SERVER_NOT_AVAILABLE,
-		atypes.BATCH_FAILED,
-		atypes.MAX_ERROR_RATE,
-		atypes.MAX_RETRIES_EXCEEDED,
-	)
+// retryWrite runs write under policy, which decides whether a failed attempt
+// is retried, and counts each attempt after the first as a retry in stats.
+func retryWrite(ctx context.Context, policy *models.RetryPolicy, stats *models.RestoreStats, write func() error) error {
+	attempted := false
+
+	return policy.Do(ctx, func() error {
+		if attempted {
+			stats.IncrRetryPolicyAttempts()
+		}
+
+		attempted = true
+
+		return write()
+	})
 }
 
 func shouldIgnore(err a.Error) bool {

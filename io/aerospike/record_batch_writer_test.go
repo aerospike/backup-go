@@ -174,7 +174,7 @@ func TestFlushBuffer_PartialFailures_WithNilBatchError_ReturnsOpErr(t *testing.T
 	}
 }
 
-func TestFlushBuffer_RetryableBatchError_ShouldRetryBranch(t *testing.T) {
+func TestFlushBuffer_TimeoutBatchError_KeepsBuffer(t *testing.T) {
 	retryErr := asErr(atypes.TIMEOUT, true)
 	callCount := 0
 
@@ -204,7 +204,7 @@ func TestFlushBuffer_RetryableBatchError_ShouldRetryBranch(t *testing.T) {
 	}
 }
 
-func TestFlushBuffer_NonRetryableBatchError_DefaultBranch(t *testing.T) {
+func TestFlushBuffer_ParameterBatchError_KeepsBuffer(t *testing.T) {
 	nonRetry := asErr(atypes.PARAMETER_ERROR, false)
 
 	asc := &mockDBWriter{batchFn: func(_ *a.BatchPolicy, _ []a.BatchRecordIfc) a.Error {

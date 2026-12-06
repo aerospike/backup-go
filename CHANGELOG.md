@@ -139,6 +139,14 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   the new `models.ErrNotRetryable`. If `ShouldRetry` is nil, every error is retried as before.
   `asinfo.ResultCode` returns the Aerospike result code an error carries, so a predicate can
   match codes such as `PARAMETER_ERROR` instead of messages. (BKRS-572)
+- `backup.RetryableAerospike` and `backup.RetryableS3` are ready-made `ShouldRetry` predicates.
+  `RetryableAerospike` stops only on failures known to repeat: the `ErrInvalidConfig`,
+  `ErrCorruptData` and `ErrUnsupported` classes, and the result codes `PARAMETER_ERROR`,
+  `BIN_TYPE_ERROR`, `RECORD_TOO_BIG`, `KEY_MISMATCH`, `BIN_NAME_TOO_LONG`, `NOT_AUTHENTICATED`,
+  `ROLE_VIOLATION` and `NOT_WHITELISTED`, of every failure in a joined error. Codes that also
+  report a passing state, such as `FAIL_FORBIDDEN` and `INVALID_NAMESPACE`, are retried.
+  `RetryableS3` stops only on an S3 answer of 404, such as `NoSuchUpload` or `NoSuchBucket`.
+  (BKRS-572)
 
 ### Changed
 
@@ -312,6 +320,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 
 ### Fixed
 
+- The record writers leave the retry decision to the restore's `RetryPolicy` and its
+  `ShouldRetry`. `RestoreStats.GetRetryPolicyAttempts` counts the retries made, whatever the
+  failure: an attempt no retry follows is no longer counted, and failures with any result code
+  and a batch re-sent for its failed records now are, once per re-send. A failed attempt is logged
+  at Debug instead of a Warn that announced a retry. (BKRS-572)
 - `pkg/server/segvalidator` reported every segment of a backup written under a path as missing:
   a manifest names its segments from that path down, leaving the path out, and the segments were
   looked for at the root of the storage. The segments a manifest names are now located below the

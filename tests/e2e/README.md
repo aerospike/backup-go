@@ -1,0 +1,196 @@
+# End-to-end tests
+
+End-to-end tests of the backup library. backup-go runs in-process against a real
+Aerospike Enterprise node that the tests start themselves in a Docker container
+([testcontainers-go](https://golang.testcontainers.org/)), writes real backup files to
+local storage, and the tests read those files back to check what they hold. Docker must be
+running; `make integration-up` is **not** needed.
+
+```bash
+make test-e2e
+```
+
+To run one suite or one test, pass `-run` the runner, then the test:
+
+```bash
+go test -tags=integration -count=1 -v ./tests/e2e/ -run 'TestScanBackup/TestPartitionFilters'
+```
+
+The package carries the same `integration` build tag as the rest of the integration tests,
+so `make test-integration` and `make coverage` (what CI runs) include it. Each suite starts
+its own node on a host port Docker picks, so it never touches the shared server on
+`127.0.0.1:3000` and can run alongside the other packages.
+
+## Where things are
+
+- **`*_test.go` files are the tests.** `suite_test.go` declares the suites and their
+  runners; every other `*_test.go` file declares only `Test*` methods, each with a doc
+  comment saying what it checks.
+- **The other `.go` files are the infrastructure**: the suite base, the Aerospike
+  container, seeding, running a backup (`backupToDir`, `backupToFile`), reading it back
+  (`readBackupDir`, `readBackupFiles`) and the assertions. The package comment in
+  [`doc.go`](doc.go) maps each file.
+
+A test reads top to bottom as: seed what it needs (`seedRecords`, `seedIndex`, `seedUDF`),
+build a config with `newBackupConfig()` and change only the fields the test is about, run the
+backup, read the files back, and assert. Every test starts on an empty namespace; indexes and
+UDFs a test creates are removed when it ends.
+
+The check is on the files, not only on the job's stats: `readBackupFiles` decodes every file
+with the ASB decoder, requires each to be a valid ASB file and every record to appear only
+once, and `assertBackupHolds` compares the records, by digest, set and bins, with what was
+seeded. Seeded records carry a random bin, so a backup from another test cannot pass.
+
+## Adding a test
+
+1. Every test here needs a container. A test that runs without Docker is a unit test: put
+   it next to the code it tests instead.
+2. Add a `Test*` method on the suite that already starts what you need, in the file for its
+   area. A new area gets a new `<area>_test.go`; a new kind of cluster (security, TLS,
+   several nodes) gets a new suite in `suite_test.go`.
+3. Write the doc comment first: its first paragraph is the row in the table below. Name the
+   gaps too: what the test deliberately does not cover, and why.
+4. Anything that is not the scenario itself (a container, a fixture, a helper two tests
+   share) goes in a non-test file.
+5. Add the row to the table below.
+
+## Tests
+
+### TestScanBackup
+
+ScanBackupSuite runs scan-based backups (`Client.Backup`) of one shared Aerospike node with
+security off into local storage, and reads the files back to check what they hold.
+
+| Test | What it checks |
+|---|---|
+| [`TestNamespace`](scan_test.go) | Backs up the whole namespace into a directory with the default config and checks that the backup holds every record of every set, with its bins, and that the job's stats count what is on disk. |
+| [`TestSetList`](scan_test.go) | Backs up one set out of two and checks that only its records are in the backup. |
+| [`TestBinList`](scan_test.go) | Backs up one bin out of three and checks that every record is in the backup holding only that bin. |
+| [`TestFilterExpression`](scan_test.go) | Backs up with a filter expression of id >= 10 and checks that only the 20 matching records out of 30 are in the backup. |
+| [`TestPartitionFilters`](scan_test.go) | Backs up two disjoint partition ranges, a quarter of the partitions each, and checks that the backup holds exactly the records whose digest falls in one of them. |
+| [`TestParallel`](scan_test.go) | Backs up with 8 concurrent scans into 4 files and checks that every record lands in the backup exactly once across them. |
+| [`TestFileLimit`](scan_test.go) | Backs up with a file size limit far below the size of the data and checks that the backup is split across several files, each a valid ASB file on its own, with every record in exactly one of them. |
+| [`TestSingleFile`](scan_test.go) | Backs up into one named file instead of a directory and checks that the file holds every record. |
+| [`TestIndexesAndUDFs`](metadata_test.go) | Backs up a namespace holding records, a secondary index and a UDF, and checks that the backup holds all three as they were created. |
+| [`TestNoRecords`](metadata_test.go) | Backs up with NoRecords set and checks that the backup holds the secondary index and the UDF but no record. |
+| [`TestNoIndexesNoUDFs`](metadata_test.go) | Backs up with NoIndexes and NoUDFs set and checks that the backup holds every record but neither the secondary index nor the UDF. |
+
+## Server-side backup guarantees (planned, part 1)
+
+Status: **plan, reviewed by ABS, not implemented yet.** It lists what backup-go's e2e tests will pin about
+server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
+testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
+or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in
+the table, and its doc comment will start with the ID.
+
+### Who tests what
+
+backup-go owns, and these tests pin:
+- building the info commands from the request structs
+- parsing the server's answers
+- combining several nodes' answers into one
+- retries and `asinfo.ErrOutcomeUnknown`
+- listing backups from `metadata.json`
+- that a job does what its request says
+
+ABS owns everything above that: its config and the mapping from its DTOs to
+`RequestBackup`/`RequestRestore`, scheduling, the S3 folder per routine, which backups to
+restore and in what order, strict/fuzzy refusals, retention, metrics, routine state and the
+cancel sequence. ABS proves a field reached the server by reading it back from the job
+status; the effect of the field is proven here.
+
+### API under test
+
+- `backup.ServerBackupInfo` through `Client.InfoClient()`:
+  - jobs: `StartBackup`, `StartRestore`, `GetBackupStatus`, `GetRestoreStatus`
+  - control: `AbortBackup`, `AbortRestore`, `OpenRestore`, `ClearRestoreStorage`
+  - `PrepareRestore` is out of scope: ABS does not call it.
+- `pkg/asinfo`: `ErrOutcomeUnknown`, `IsJobID`
+- `pkg/server/lister`: `NewLister`, `FetchAllMetadata`, `GetMetadata`, `ErrMetadataNotFound`
+- `pkg/asinfo/models`:
+  - requests: `RequestCommon`, `RequestBackup`, `RequestRestore`
+  - status: `ResponseBackupState`, `ResponseRestoreState`
+  - state values: `BackupState`, `RestoreState`, `NamespaceState`, `ClearState`, `AbortOrigin`, `Consistency`
+
+Storage is S3 only (`Storage: "aws-s3"`), on MinIO. The request carries `Profile` and `Endpoint`
+but no keys: the node reads the profile from its own `/root/.aws/credentials`. Compression
+and encryption are out of scope: the server does not support them.
+
+### Environment
+
+Server-side backup is not in a published image yet. `ServerBackupSuite` starts one node from
+either:
+- `BACKUP_GO_E2E_SERVER_IMAGE`, an image whose `asd` has server-side backup, or
+- `BACKUP_GO_E2E_ASD_BINARY`, a locally built `asd` mounted into `aerospike-builder:latest`.
+  It defaults to `~/work/aerospike-server/target/Linux-<arch>/bin/asd`.
+
+Either way it also needs `BACKUP_GO_E2E_FEATURES_CONF`, an Enterprise feature key. The suite
+**skips** when neither the image nor the binary is available, so `make test-e2e` keeps passing
+without them. The node runs with `--preview backup-restore` and a config whose namespaces
+are on file devices, since fuzzy restore needs SSD storage. MinIO is reached by the node and
+the tests at the host's LAN address. This all mirrors ABS's `test/integration/serverbuild.go`.
+
+Timing on one node: a strict backup takes about 44 s (two 20 s clock-skew holds), a fuzzy one
+2–4 s. Tests use **fuzzy** unless strict is what they check. Strict tests are marked in the
+table.
+
+### Guarantees
+
+P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywhere else.
+
+| ID | Guarantee | API and fields | Policy | Pri | Test |
+|---|---|---|---|---|---|
+| SB-1 | A started backup runs to COMPLETE. `StartBackup` returns a job ID that `IsJobID` accepts. Polling `GetBackupStatus` ends in `COMPLETE` with `Policy` and `AchievedConsistency` = fuzzy, `RecsBackedUp` equal to the records seeded, `BytesBackedUp` > 0, `RecsReadFailed` = 0, `StartTime` ≤ `FinishTime`, and no `ErrorReason` or `AbortOrigin`. The lister's `GetMetadata` returns the job with `BackupStatusComplete`. | `StartBackup`, `GetBackupStatus`, `IsJobID`, `GetMetadata`; `Namespace`, `Storage`, `Path`, `Bucket`, `Region`, `Profile`, `Endpoint`, `Policy` | fuzzy | P1 | `TestBackupComplete` |
+| SB-2 | The same with the strict policy: `COMPLETE`, `AchievedConsistency` = strict, `RecsBackedUp` ≥ the records seeded. The incremental scan may count a record twice, so the count is not exact. | as SB-1 | strict | P1 | `TestBackupCompleteStrict` |
+| SB-3 | Every non-zero backup setting is echoed in the job status. | `BackupRPS`, `BackupWorkerThreads`, `BackupUploadThreads` → the same `ResponseBackupState` fields | fuzzy | P1 | `TestBackupSettingsEcho` |
+| SB-4 | A zero number, empty string or nil pointer in a request is left out of the command, so the server applies its default. Pinned on the built command for every field of `RequestCommon`, `RequestBackup` and `RequestRestore`. End to end, a request with every optional field unset completes. | all optional request fields | fuzzy | P1 | `TestRequestOmitsUnsetFields` (+ unit test in `pkg/asinfo`) |
+| SB-5 | `SetList` backs up only the listed sets: a fuzzy restore of the backup into the emptied namespace brings back exactly their records. | `SetList` | fuzzy | P1 | `TestBackupSetList` |
+| SB-6 | `BinList` backs up only the listed bins of each record. | `BinList` | fuzzy | P1 | `TestBackupBinList` |
+| SB-7 | `FilterExp` backs up only the records the expression matches. | `FilterExp` | fuzzy | P1 | `TestBackupFilterExpression` |
+| SB-8 | `ModifiedAfter` and `ModifiedBefore` back up only the records last updated in that window. | `ModifiedAfter`, `ModifiedBefore` | fuzzy | P1 | `TestBackupModifiedWindow` |
+| SB-9 | `NoIndexes` and `NoUDFs` leave the secondary indexes and UDFs out of the backup. Without them, both are backed up and restored. | `NoIndexes`, `NoUDFs` | fuzzy | P1 | `TestBackupNoIndexesNoUDFs` |
+| SB-10 | `NoConfig` false uploads each node's config file with the backup; true does not. | `NoConfig` | fuzzy | P2 | `TestBackupNoConfig` |
+| SB-11 | A failure on the server side ends the job in a terminal state with `AbortOrigin` = server and a non-empty `ErrorReason`, passed through verbatim. The trigger is a bucket that does not exist. | `GetBackupStatus`; `State`, `AbortOrigin`, `ErrorReason` | fuzzy | P1 | `TestBackupServerFailure` |
+| SB-12 | `AbortBackup` on a running job ends it as `ABORTED` with `AbortOrigin` = operator and `FinishTime` set. The job is slowed with `BackupRPS` so it is still running. | `AbortBackup`, `GetBackupStatus` | fuzzy | P1 | `TestAbortBackup` |
+| SB-13 | The lister lists complete and aborted backups from their `metadata.json`. It skips a job folder without `metadata.json`, and `GetMetadata` on it returns `ErrMetadataNotFound`. `IsJobID` accepts the server's job IDs and rejects other folder names. | `NewLister`, `FetchAllMetadata`, `GetMetadata`, `IsJobID`; `Metadata`, `Statistics`, `BackupStatus*`, `AchievedConsistency*` | fuzzy | P1 | `TestListBackups` |
+| SB-14 | A strict restore of one backup clears the namespace and leaves exactly the backup's data: a record written after the backup is gone. `GetRestoreStatus` ends in `COMPLETE`. Its counters are exact: `Total`, `Applied` and `Filtered` match the records seeded, and `FilteredNotOurs` is 0 on one node. ABS derives read, inserted and skipped from them. | `StartRestore`, `GetRestoreStatus`; `BackupIDs`, `Policy`; `Total`, `Applied`, `Filtered`, `FilteredNotOurs` | strict | P1 | `TestRestoreStrict` |
+| SB-15 | A strict restore of `BackupIDs=full,incr` applies deletes only from the second backup on. | `BackupIDs` (oldest first) | strict | P1 | `TestRestoreStrictChain` |
+| SB-16 | A fuzzy restore into a live namespace applies no deletes. It skips a record whose live generation is higher. The counters are exact: `GenerationSkipped` equals the number of such fresher records, `Filtered` includes them, and `Applied` counts the rest. | `StartRestore`, `GetRestoreStatus`; `Policy`; `GenerationSkipped`, `Filtered`, `Applied`, `Total` | fuzzy | P1 | `TestRestoreFuzzyIntoLive` |
+| SB-17 | Every non-zero restore setting the status reports is echoed in it. That includes the fuzzy-only `MaxInflight` and `IgnoreRecordError`; ABS counts `Failed` as ignored only when `IgnoreRecordError` is set. The status has no fields for `RetryBaseIntervalMs`, `RetryMultiplier`, `RetryMaxAttempts` or `ApplyMetadataLast`: only SB-4 covers them, on the built command. | `RestoreWorkerThreads`, `RestoreDownloadThreads`, `RestoreRPS`, `ExtraTTL`, `MaxInflight`, `IgnoreRecordError` | fuzzy | P1 | `TestRestoreSettingsEcho` |
+| SB-18 | `ExtraTTL` extends the expiry of every restored record that expires, and leaves records that never expire alone. | `ExtraTTL` | fuzzy | P1 | `TestRestoreExtraTTL` |
+| SB-19 | `SetList` on a restore restores only the listed sets. | `SetList` (restore) | fuzzy | P1 | `TestRestoreSetList` |
+| SB-20 | `AbortRestore` during a running restore ends it as `ABORTED`. `OpenRestore` right after the abort is valid, and the namespace then takes writes. | `AbortRestore`, `OpenRestore`, `GetRestoreStatus` | strict | P1 | `TestAbortRestoreThenOpen` |
+| SB-21 | A strict restore into a namespace whose storage is not empty reports `Clear` = `required` while the job runs. `ClearRestoreStorage(namespace, jobID)` then releases it, and the same job goes on to `COMPLETE` with `NsState` = `NONE`. This is the flow ABS runs in `restoreJob.advance`. | `StartRestore`, `GetRestoreStatus`, `ClearRestoreStorage`; `Clear`, `NsState` | strict | P1 | `TestRestoreClearsStorage` |
+| SB-22 | `ErrOutcomeUnknown` is returned only when an attempt may have reached the server. Then the returned job ID is valid for `AbortBackup`. A start the server cleanly refuses is not wrapped in it, and its Aerospike result code stays reachable through `errors.As`. | `StartBackup`, `StartRestore`, `AbortBackup`; `ErrOutcomeUnknown` | fuzzy | P1 | `TestCleanRefusalIsNotOutcomeUnknown` (+ fault-injection unit tests in `pkg/asinfo`) |
+| SB-23 | Starting on an unknown namespace is refused. Truncate state is reported both ways ABS handles it: a strict restore refused at start passes on the server's text, which contains "holds truncate state", and a started job held by it reports `HeldReason` = `truncate-state-live`, combined across nodes. | `StartBackup`, `StartRestore`, `GetRestoreStatus`; `HeldReason` | strict | P2 | `TestStartRefusals` |
+| SB-24 | Starting a backup while another runs on the same namespace returns a defined refusal. | `StartBackup` | fuzzy | P2 | `TestBackupAlreadyRunning` |
+| SB-25 | Aborting a job that has ended, or never existed, returns an error that wraps `errclass.ErrNotFound`, documented on `AbortBackup` and `AbortRestore`. If the server cannot tell an ended job from one that never existed, the doc says so. ABS aborts after an ambiguous start and tells "never started" from a real failure by it. | `AbortBackup`, `AbortRestore` | fuzzy | P2 | `TestAbortEndedOrUnknownJob` |
+| SB-26 | On several nodes, the job status combines every node's answer into one: one state, and record and byte counts summed across nodes. Every node reads every change segment and filters out other nodes' partitions, so `FilteredNotOurs` is reported and the combined counts do not count those records twice. | `GetBackupStatus`, `GetRestoreStatus` | fuzzy | P2 | `TestMultiNodeStatus` (separate multi-node suite) |
+| SB-27 | A running job reports progress that only moves forward. Sampled while a backup runs, slowed with `BackupRPS`: `ProgressPct` stays within 0–100 and never falls, `RecsBackedUp` never falls and ends at the final count, and `RecsPerSec`, `BytesOutPerSec`, `BytesBackedUp` and `RecsReadFailed` parse on every sample. `ProgressPct` is 100 at `COMPLETE`. The same for a restore's `ProgressPct`, slowed with `RestoreRPS`. ABS's running-job state and `TestServerProgress` read these fields. | `GetBackupStatus`, `GetRestoreStatus`; `ProgressPct`, `RecsBackedUp`, `BytesBackedUp`, `RecsPerSec`, `BytesOutPerSec`, `RecsReadFailed` | fuzzy | P1 | `TestRunningJobProgress` |
+
+The values ABS switches on are asserted literally wherever a test observes them, so a rename
+fails here first:
+- `BackupState`: `COMPLETE`, `FAILED`, `ABORTED`, `BASE_SCAN_ACTIVE`
+- `RestoreState`: `ACTIVE`, `COMPLETE`, `FAILED`, `ABORTED`, `ABORTING`
+- `NamespaceState`: `NONE`, `PREPARING`
+- `ClearState`: `required`
+- `AbortOrigin`: `operator`, `server`
+- policy and consistency: `strict`, `fuzzy`
+
+### Decisions
+
+- **SB-25:** aborting an ended or unknown job returns an error that wraps `errclass.ErrNotFound`, not nil.
+- **SB-23:** P2 is accepted, though a refused strict restore takes about 113 s.
+- **SB-11:** only a non-empty `ErrorReason` passed through verbatim is pinned. ABS asserts the
+  server's wording itself.
+- **Environment variables:** `BACKUP_GO_E2E_*` only. ABS's `ABS_IT_*` names are not read. Both
+  default to the same local paths.
+- **CI:** without a server-backup image, backup-go's CI skips this suite. Running it on pull
+  requests needs the setup ABS has in `.github/workflows/integration-test.yml`:
+  - a JFrog OIDC provider and audience configured for this repository
+    (`JF_ARTIFACTORY_URL`, `JF_PROJECT`, `JF_OIDC_PROVIDER`, `JF_OIDC_AUDIENCE`);
+  - the `FEATURES_CONF` secret;
+  - a step that picks the newest `aerospike-server-enterprise/preview-<branch>-*` image.
+
+  Fork pull requests get no OIDC token and skip the suite. The JFrog and secret setup is repo
+  admin work.

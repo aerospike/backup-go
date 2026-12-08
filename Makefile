@@ -53,6 +53,12 @@ test-race:
 test-integration:
 	$(GO) test -tags=$(INTEGRATION_TAG) $(GO_TEST_FLAGS) ./...
 
+# End-to-end tests only. They start their own Aerospike in Docker, so they need
+# Docker running but not `make integration-up` (see tests/e2e/README.md).
+.PHONY: test-e2e
+test-e2e:
+	$(GO) test -tags=$(INTEGRATION_TAG) -count=1 -v -timeout=10m ./tests/e2e/...
+
 .PHONY: integration-up integration-down integration-status integration-restart
 integration-up:
 	$(INTEGRATION_SERVICES) up

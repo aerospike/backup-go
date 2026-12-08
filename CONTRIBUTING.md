@@ -17,6 +17,7 @@
 | `make integration-down` | Stop and remove those containers |
 | `make integration-status` | Show whether each service is running |
 | `make test-integration` | Unit **and** integration tests. Needs `make integration-up` |
+| `make test-e2e` | End-to-end tests in [tests/e2e](tests/e2e/README.md). They start their own Aerospike; Docker running is enough |
 | `make test` | Verbose alias for the unit tests |
 | `make coverage` | Unit + integration tests with a coverage profile; this is what CI uploads |
 | `make fmt` | Applies the formatters from `.golangci.yaml` |
@@ -66,6 +67,19 @@ make integration-down
 The script lives at [scripts/integration-services.sh](scripts/integration-services.sh).
 Container names are prefixed with `backup-go-` so they do not clash with other local stacks.
 MinIO stands in for S3; the script creates the `backup` and `asbackup` buckets the tests need.
+
+### End-to-end tests
+
+[tests/e2e](tests/e2e/README.md) runs the library against an Aerospike node it starts itself
+with [testcontainers-go](https://golang.testcontainers.org/), on a port Docker picks, and
+checks the backup files it writes. It needs Docker running but none of the services above:
+
+```bash
+make test-e2e
+```
+
+It carries the same `integration` tag, so `make test-integration` and `make coverage` run it
+too. See [tests/e2e/README.md](tests/e2e/README.md) for its layout and how to add a test.
 
 ### Community Edition vs Enterprise Edition
 

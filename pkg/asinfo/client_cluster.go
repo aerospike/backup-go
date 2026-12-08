@@ -39,6 +39,10 @@ func (ic *Client) GetVersion(ctx context.Context) (infomodels.AerospikeVersion, 
 		var lowestVersion infomodels.AerospikeVersion
 
 		for i, node := range nodes {
+			if !node.IsActive() {
+				continue
+			}
+
 			currentVersion, err := ic.getAerospikeVersion(node)
 			if err != nil {
 				return zero, fmt.Errorf("failed to get version from node %s: %w", node.String(), err)
@@ -120,6 +124,16 @@ func (ic *Client) SupportsBatchWrite(ctx context.Context) (bool, error) {
 	}
 
 	return v.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsBatchWrites), nil
+}
+
+// SupportsVectorDataType reports whether the cluster version supports the vector data type.
+func (ic *Client) SupportsVectorDataType(ctx context.Context) (bool, error) {
+	v, err := ic.GetVersion(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to get aerospike version: %w", err)
+	}
+
+	return v.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsVectorDataType), nil
 }
 
 // GetRecordCount counts number of records in given namespace and sets.

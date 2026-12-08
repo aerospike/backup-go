@@ -47,6 +47,8 @@ var slowTests = []string{
 	"TestServerBackup/TestStartRefusals",           // retried refusals, ~22 s
 	"TestServerBackup/TestAbortEndedOrUnknownJob",  // retried not-found reads, ~18 s
 	"TestServerBackup/TestBackupModifiedWindow",    // three pauses, ~15 s
+	"TestScanBackup/TestBandwidth",                 // two throttled jobs, ~7 s
+	"TestScanBackup/TestBackupRecordsPerSecond",    // one throttled backup, ~5 s
 }
 
 // shard is one of total shares of the tests, and the tests it owns, by

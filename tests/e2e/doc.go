@@ -36,9 +36,11 @@
 //	names.go       the fixed names the tests use (namespace, sets, bins, …)
 //	seed.go        writes the records, indexes and UDFs a test backs up
 //	backup.go      runs a backup through the library into local storage
+//	scanrestore.go restores a backup through the library, and reads the node's records
 //	files.go       reads a backup back from disk with the ASB decoder
 //	assert.go      assertions on what a backup holds
-//	aerospike.go   the plain Aerospike node shared by a suite, and connecting to a node
+//	aerospike.go   the plain Aerospike node shared by a suite, and connecting to a node;
+//	               its configuration is testdata/scan_aerospike.template.conf
 //	serverbuild.go ServerClusterSuite: one node of a server build with server-side
 //	               backup, started from an image or a local asd; skipped without one
 //	servercluster.go  a cluster of several such nodes on a Docker network of their own

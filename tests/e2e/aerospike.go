@@ -25,13 +25,17 @@ import (
 	tcAerospike "github.com/testcontainers/testcontainers-go/modules/aerospike"
 )
 
-// startAerospike starts a stock EE node with no security and connects to it.
+// startAerospike starts a stock EE node with no security and connects to it. Its
+// configuration, testdata/scan_aerospike.template.conf, holds the namespaces namespace
+// and mappedNamespace.
 func (s *Suite) startAerospike() {
 	ctx := s.T().Context()
 
 	asContainer, err := tcAerospike.Run(ctx, aerospikeImage,
-		testcontainers.WithEnv(map[string]string{
-			"REPL_FACTOR": "1",
+		testcontainers.WithFiles(testcontainers.ContainerFile{
+			HostFilePath:      "testdata/scan_aerospike.template.conf",
+			ContainerFilePath: "/etc/aerospike/aerospike.template.conf",
+			FileMode:          0o644,
 		}),
 	)
 	// Run can return a container together with an error (it started, then failed

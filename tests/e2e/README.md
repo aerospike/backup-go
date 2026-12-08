@@ -74,7 +74,9 @@ seeded. Seeded records carry a random bin, so a backup from another test cannot 
 ### TestScanBackup
 
 ScanBackupSuite runs scan-based backups (`Client.Backup`) of one shared Aerospike node with
-security off into local storage, and reads the files back to check what they hold.
+security off into local storage, and reads the files back to check what they hold. The node,
+configured by `testdata/scan_aerospike.template.conf`, has two namespaces in memory: `test`, and
+`e2eOther`, which a restore maps `test` to. The suite also runs the scan restores below.
 
 | Test | What it checks |
 |---|---|
@@ -89,6 +91,31 @@ security off into local storage, and reads the files back to check what they hol
 | [`TestIndexesAndUDFs`](metadata_test.go) | Backs up a namespace holding records, a secondary index and a UDF, and checks that the backup holds all three as they were created. |
 | [`TestNoRecords`](metadata_test.go) | Backs up with NoRecords set and checks that the backup holds the secondary index and the UDF but no record. |
 | [`TestNoIndexesNoUDFs`](metadata_test.go) | Backs up with NoIndexes and NoUDFs set and checks that the backup holds every record but neither the secondary index nor the UDF. |
+
+### Scan restore guarantees (part 2)
+
+The same suite restores scan backups through `Client.Restore`, in
+[scan_restore_test.go](scan_restore_test.go). ABS restores scan backups this way and relies on
+these rows instead of testing them again; it cites the ID, which is never reused. Each test's doc
+comment starts with its ID. The integration tests at the repository root cover a plain round
+trip, AES128, ZSTD, restore `BinList`, the restore's `RecordsPerSecond` and expired records;
+these rows cover what they leave out. Socket and total timeouts and the node list are not
+tested (FINDINGS, delegated table).
+
+| ID | Guarantee | What ABS sets | Test |
+|---|---|---|---|
+| SR-1 | `CREATE_ONLY` writes only the records that do not exist: a record updated since the backup keeps its live value, a deleted one comes back. `RecordsExisted` counts the 15 existing records of 20, `RecordsInserted` the 5 written, on the batch writer and the single one. | unique: `RecordExistsAction` `CREATE_ONLY`, `GenerationPolicy` `EXPECT_GEN_GT`, `SendKey`; `DisableBatchWrites` | `TestRestoreUnique` |
+| SR-2 | `REPLACE` writes each record whole, so a bin added since the backup is gone; `UPDATE`, the client's default when `WritePolicy` is nil, merges, so the added bin stays. Both writers. | replace: `RecordExistsAction` `REPLACE` (with `GenerationPolicy` `NONE`); default: `UPDATE` | `TestRestoreReplace` |
+| SR-3 | ABS's default restore writes a record only when the backup's generation is greater than the live one: of 20 records, 5 updated since keep their live values and 10 untouched keep their generation, and `RecordsFresher` counts all 15; the 5 deleted come back, counted by `RecordsInserted`. `GenerationPolicy` `NONE` writes all 20 back. Both writers. | default: `UPDATE`, `EXPECT_GEN_GT`, `SendKey`; no-generation: `GenerationPolicy` `NONE` | `TestRestoreGeneration` |
+| SR-4 | `ExtraTTL` adds its seconds to every restored record that expires and leaves a record that never expires alone. SB-18 covers the server restore. | `ExtraTTL` | `TestRestoreExtraTTL` |
+| SR-5 | `SetList` on a restore restores only the listed sets. | `SetList` | `TestRestoreSetList` |
+| SR-6 | `Namespace` with `Source` and `Destination` restores the records of the backup of one namespace into another, and writes no record into the source. The secondary index is restored into the source namespace instead of the destination (FINDINGS L6); that check is skipped. | `Namespace` | `TestRestoreNamespaceMapping` |
+| SR-7 | A backup encrypted with AES128 (key file) or AES256 (key in an environment variable, base64) holds no record in plain text and does not start with the ASB header. It restores with the same key, and fails with another key or none, writing no record. | `EncryptionPolicy`: `Mode`, `KeyFile`, `KeyEnv` | `TestRestoreEncryption` |
+| SR-8 | A ZSTD backup is made of zstd frames and is smaller than the uncompressed one. It restores with the policy and fails without it, writing no record. ZSTD with AES256 restores too. | `CompressionPolicy` | `TestRestoreCompression` |
+| SR-9 | `Compact` writes blobs unencoded instead of in base64, so the backup is smaller, and the restore gives back bytes, list and map bins as they were. | `Compact` | `TestRestoreCompact` |
+| SR-10 | A restore recreates the secondary index and the UDF, and they work: a range query returns exactly the matching records once the index is built, and the UDF runs. `NoRecords` restores them and no record; `NoIndexes` and `NoUDFs` restore the records and neither. | `NoRecords`, `NoIndexes`, `NoUDFs` | `TestRestoreIndexesAndUDFs` |
+| SR-11 | `ConfigBackup.RecordsPerSecond`, the library's own limit, slows a backup of 500 records at 100 per second to at least 4.99 s, less 1 s. Only the lower bound is asserted. | `RecordsPerSecond` | `TestBackupRecordsPerSecond` |
+| SR-12 | `Bandwidth` set to a quarter of a job's bytes per second makes a backup and a restore each take at least 3 s, less 1 s: the limiter lets the first second's worth through at once. Only the lower bound is asserted. | `Bandwidth` | `TestBandwidth` |
 
 ## Server-side backup guarantees (planned, part 1)
 
@@ -174,7 +201,7 @@ P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywher
 | SB-6 | `BinList` backs up only the listed bins of each record. | `BinList` | fuzzy | P1 | `TestBackupBinList` |
 | SB-7 | `FilterExp` backs up only the records the expression matches. | `FilterExp` | fuzzy | P1 | `TestBackupFilterExpression` |
 | SB-8 | `ModifiedAfter` and `ModifiedBefore` back up only the records last updated in that window. | `ModifiedAfter`, `ModifiedBefore` | fuzzy | P1 | `TestBackupModifiedWindow` |
-| SB-9 | `NoIndexes` and `NoUDFs` leave the secondary indexes and UDFs out of the backup. Without them, both are backed up and restored. The restoring half is skipped: a fuzzy restore sometimes completes without the index (FINDINGS S2). | `NoIndexes`, `NoUDFs` | fuzzy | P1 | `TestBackupNoIndexesNoUDFs` |
+| SB-9 | `NoIndexes` and `NoUDFs` leave the secondary indexes and UDFs out of the backup. Without them, both are backed up and restored. Only the restored index's check is skipped: a fuzzy restore sometimes completes without the index (FINDINGS S2). The records and the UDF are checked. | `NoIndexes`, `NoUDFs` | fuzzy | P1 | `TestBackupNoIndexesNoUDFs` |
 | SB-10 | `NoConfig` false uploads each node's config file with the backup, one per node, holding the node's configuration; true does not. The node uploads it while it tears the job down, before it sets `FinishTime`, so the test reads the folder once the finish time is set, with no waiting window. | `NoConfig` | fuzzy | P2 | `TestBackupNoConfig` |
 | SB-11 | A failure on the server side ends the job as `ABORTED` with `AbortOrigin` = server and a non-empty `ErrorReason`, passed through verbatim. `FAILED` may come first and is not an end state: it means a node failed, and the principal then aborts the job on every node. It lasts less than a poll, so it is not asserted. The trigger is a bucket that does not exist. | `GetBackupStatus`; `State`, `AbortOrigin`, `ErrorReason` | fuzzy | P1 | `TestBackupServerFailure` |
 | SB-12 | `AbortBackup` on a running job ends it as `ABORTED` with `AbortOrigin` = operator and `FinishTime` set. The job is slowed with `BackupRPS` so it is still running. | `AbortBackup`, `GetBackupStatus` | fuzzy | P1 | `TestAbortBackup` |

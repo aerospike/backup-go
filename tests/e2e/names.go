@@ -20,6 +20,9 @@ package e2e
 const (
 	// namespace is the namespace the stock Aerospike image comes with.
 	namespace = "test"
+	// mappedNamespace is the second namespace of the scan suite's node, which a
+	// restore maps namespace to.
+	mappedNamespace = "e2eOther"
 	// setName is the set most tests seed and back up.
 	setName = "e2eSet"
 	// otherSetName is a second set, for tests that check what a backup leaves out.

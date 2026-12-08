@@ -18,13 +18,14 @@ and T6 was seen failing once against a staged broken condition.
 | L3 | A start the server refuses is retried 4 times, about 7 s, under the default retry policy | SB-22, `TestStartRefusals` | open |
 | L4 | `parseInfoFields` drops parse errors and missing keys, so a status field the server stops sending reads as zero | `pkg/asinfo/models/job_status.go:153-159` | open |
 | L5 | The `BackupPolicyBestEffort` doc says best-effort falls back to fuzzy after a failure. It does not say that a filter expression reading the clock (TTL, time since update) always commits it fuzzy from the base scan, which SB-28 shows | `pkg/asinfo/models/requests.go:24-27`, SB-28 | open |
+| L6 | A restore with `Namespace` mapping maps the records only. `NewChangeNamespace` rewrites record keys and passes every other token through, so the backup's secondary indexes are created in the source namespace, not the destination. *Run:* after a restore mapping `test` to `e2eOther`, `sindex-list` shows the index in `test` and none in `e2eOther`. ABS's namespace mapping inherits this. SR-6 skips its index check with a pointer here | `internal/processors/change_namespace.go:46`, SR-6 | open |
 
 ## Server behaviour ABS reports
 
 | ID | Finding | Evidence | Status |
 |----|---------|----------|--------|
 | S1 | A fuzzy restore of a strict chain counts each tombstone copy in `Deletes`: 20 for the 10 durable deletes of SB-32's incremental backup, which holds one copy per round that read it. The strict restore of the same chain counts 10. ABS reports `Deletes`, so a fuzzy chain restore over-reports deletes by up to the number of rounds | SB-15 (10), SB-32 (*run:* 20); SB-32 asserts 10 ≤ `Deletes` ≤ 20 | open |
-| S2 | A fuzzy server restore can report `COMPLETE` without recreating a secondary index the backup holds, while it does recreate the UDF. SB-9 "with" failed in 4 of 6 full 8-shard runs: 3 of 5 read the index once at `COMPLETE`, and 1 more polled `sindex-list` for 180 s and the index never came. The restore status showed nothing unusual (Total = Applied = 20, no error). Before the restore the test drops the index, waits until `sindex-list` no longer shows it, restores the backup without the index, and drops it once more (already gone). *Probe:* SB-9 alone passed 12 of 12, four at a time and then eight at a time, four of those eight waiting 10 s after the drop. So it was not reproduced outside the full run, and whether it needs a recent drop of the index or also hits an index the node never had is unknown. Not SERVER-2448, which is the index count missing from the status. SB-9 "with" is skipped with a pointer here | SB-9, `TestBackupNoIndexesNoUDFs`; repeated runs below | open |
+| S2 | A fuzzy server restore can report `COMPLETE` without recreating a secondary index the backup holds, while it does recreate the UDF. SB-9 "with" failed in 4 of 6 full 8-shard runs: 3 of 5 read the index once at `COMPLETE`, and 1 more polled `sindex-list` for 180 s and the index never came. The restore status showed nothing unusual (Total = Applied = 20, no error). Before the restore the test drops the index, waits until `sindex-list` no longer shows it, restores the backup without the index, and drops it once more (already gone). *Probe:* SB-9 alone passed 12 of 12, four at a time and then eight at a time, four of those eight waiting 10 s after the drop. So it was not reproduced outside the full run, and whether it needs a recent drop of the index or also hits an index the node never had is unknown. Not SERVER-2448, which is the index count missing from the status. The index check of SB-9 "with" is skipped with a pointer here; its records and UDF are still checked | SB-9, `TestBackupNoIndexesNoUDFs`; repeated runs below | open |
 
 ## Tests that pass without proving the guarantee
 
@@ -38,13 +39,14 @@ and T6 was seen failing once against a staged broken condition.
 
 ## Repeated runs
 
-The whole package, five times in a row at 8 shards (`make test-e2e E2E_SHARDS=8`), on `61258fd`
-against the local asd build, 2026-12-08. Each run took 135 to 137 s.
+The whole package, five times in a row at 8 shards (`make test-e2e E2E_SHARDS=8`), against the
+local asd build, 2026-12-08: on `61258fd` (135 to 137 s a run), and again on `bc42a73` after the
+step 4 changes (134 to 138 s a run).
 
-| Test | Failed | Cause | Now |
-|------|--------|-------|-----|
-| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | the restore completed without the index (S2); the next full run polled 180 s and it never came | skipped, pointing at S2 |
-| every other test | 0 of 5 | | |
+| Test | Failed on `61258fd` | Failed on `bc42a73` | Cause | Now |
+|------|--------|--------|-------|-----|
+| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | skipped | the restore completed without the index (S2); the next full run polled 180 s and it never came | index check skipped, pointing at S2 |
+| every other test | 0 of 5 | 0 of 5 | | |
 
 CI repeats the runs with the `runs` input of the `E2E tests` workflow (`workflow_dispatch`).
 
@@ -56,24 +58,24 @@ CI repeats the runs with the `runs` input of the `E2E tests` workflow (`workflow
 | C2 | `make coverage` gives each package 10 minutes. *Run:* the e2e package takes about 9 min serial on the local asd (server suite 455 s, two-node suite 57 s, scan suite 13 s), over the budget for a package once the server suite runs there. `make test-e2e E2E_SHARDS=8` takes 2 min 18 s; it needs its own CI job |
 | C3 | Two strict backups are avoidable: SB-2 can read SB-14's backup, and SB-20 can use SB-4's request |
 
-## Delegated by ABS, with no real-node test here
+## Delegated by ABS
 
 ABS does not test these and relies on backup-go. "Unit" means a test without a node.
 
-| Behaviour | Today |
+| Behaviour | Covered by |
 |-----------|-------|
-| Restore policies: unique, replace, no-generation | none |
-| Extra TTL on a scan restore | none (SB-18 covers the server restore) |
-| Set filter at restore | unit |
-| Namespace mapping at restore | unit; the integration test maps `test` to `test` |
-| Restore failing on a wrong or missing encryption key | none |
-| AES256; compression other than ZSTD | unit / only ZSTD exists |
-| Compact | unit |
-| Bandwidth limit | unit; no rate assertion against a node |
-| `ConfigBackup.RecordsPerSecond` | none; the integration test sets `ScanPolicy.RecordsPerSecond` |
-| Socket and total timeouts | none |
-| Node list | one node, so "works", not "restricts" |
-| UDFs after a scan restore | count only |
+| Restore policies: unique, replace, no-generation | SR-1, SR-2, SR-3, both writers |
+| Extra TTL on a scan restore | SR-4 (SB-18 covers the server restore) |
+| Set filter at restore | SR-5 |
+| Namespace mapping at restore | SR-6, records only: the index is not mapped (L6) |
+| Restore failing on a wrong or missing encryption key | SR-7 |
+| AES256; compression other than ZSTD | SR-7 / only ZSTD exists (SR-8) |
+| Compact | SR-9 |
+| Bandwidth limit | SR-12, lower bound |
+| `ConfigBackup.RecordsPerSecond` | SR-11, lower bound |
+| Socket and total timeouts | none: they need fault injection |
+| Node list | one node, so "works", not "restricts": it needs two or more nodes |
+| UDFs and indexes after a scan restore | SR-10: queried and run |
 | Deeply nested records | depth 3 |
 
 Covered against a real node: data types and big records, file limit, partition list, set list

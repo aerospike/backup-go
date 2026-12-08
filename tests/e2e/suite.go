@@ -53,16 +53,17 @@ func (s *PlainClusterSuite) SetupSuite() {
 	s.startAerospike()
 }
 
-// SetupTest hands every test an empty namespace.
+// SetupTest hands every test empty namespaces.
 func (s *PlainClusterSuite) SetupTest() {
 	s.skipOtherShards()
-	s.truncateNamespace()
+	s.truncateNamespace(namespace)
+	s.truncateNamespace(mappedNamespace)
 }
 
-// truncateNamespace deletes every record in the test namespace. Indexes and
-// UDFs are not records: tests that create them remove them on cleanup.
-func (s *Suite) truncateNamespace() {
-	s.Require().NoError(s.client.Truncate(nil, namespace, "", nil))
+// truncateNamespace deletes every record in ns. Indexes and UDFs are not records:
+// tests that create them remove them on cleanup.
+func (s *Suite) truncateNamespace(ns string) {
+	s.Require().NoError(s.client.Truncate(nil, ns, "", nil))
 }
 
 // eventually calls check every interval until it returns true, and reports whether

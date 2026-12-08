@@ -41,6 +41,7 @@
 //	aerospike.go   the plain Aerospike node shared by a suite, and connecting to a node
 //	serverbuild.go ServerClusterSuite: one node of a server build with server-side
 //	               backup, started from an image or a local asd; skipped without one
+//	servercluster.go  a cluster of several such nodes on a Docker network of their own
 //	serverjobs.go  starting, polling and finishing server backup jobs, and the lister
 //	serverrestore.go  starting and following server restore jobs the way ABS does
 //	serverdata.go  writing and reading the server node's records, and S3 objects

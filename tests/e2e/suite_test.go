@@ -40,6 +40,16 @@ type ServerBackupSuite struct {
 	ServerClusterSuite
 }
 
+// MultiNodeServerSuite runs server-side backup and restore jobs on a cluster of
+// multiNodeCount nodes of the same server build, for what only shows with more than
+// one node: SB-26. It is skipped like ServerBackupSuite.
+type MultiNodeServerSuite struct {
+	ServerClusterSuite
+}
+
+// multiNodeCount is the number of nodes MultiNodeServerSuite starts.
+const multiNodeCount = 2
+
 // TestMain pulls every image up front, in parallel, before the suites run one
 // after another.
 func TestMain(m *testing.M) {
@@ -57,4 +67,8 @@ func TestScanBackup(t *testing.T) {
 
 func TestServerBackup(t *testing.T) {
 	suite.Run(t, new(ServerBackupSuite))
+}
+
+func TestServerMultiNode(t *testing.T) {
+	suite.Run(t, &MultiNodeServerSuite{ServerClusterSuite{nodeCount: multiNodeCount}})
 }

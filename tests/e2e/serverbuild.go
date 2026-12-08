@@ -86,13 +86,17 @@ const (
 //go:embed testdata/server_backup_aerospike.conf
 var serverConf string
 
-// ServerClusterSuite backs up a single-node cluster running a server build with
-// server-side backup, and restores into the same cluster, through a MinIO bucket both
-// the node and the tests reach. The node and MinIO are started once for the suite.
+// ServerClusterSuite backs up a cluster running a server build with server-side backup,
+// and restores into the same cluster, through a MinIO bucket both the nodes and the
+// tests reach. The cluster and MinIO are started once for the suite: one node, unless
+// nodeCount says more.
 //
-// All tests share the node, so they must not call T().Parallel().
+// All tests share the cluster, so they must not call T().Parallel().
 type ServerClusterSuite struct {
 	Suite
+
+	// nodeCount is the number of nodes the cluster starts with; 0 means one.
+	nodeCount int
 
 	// s3Endpoint is the MinIO endpoint, reachable from this host and from containers.
 	s3Endpoint string
@@ -106,7 +110,14 @@ func (s *ServerClusterSuite) SetupSuite() {
 	featuresConf := s.serverBuildFile(envFeaturesConf, defaultFeaturesConf)
 	image, binds := s.serverNodeImage()
 
-	s.startServerNode(image, append(binds, featuresConf+":/etc/aerospike/features.conf:ro"))
+	binds = append(binds, featuresConf+":/etc/aerospike/features.conf:ro")
+
+	if s.nodeCount > 1 {
+		s.startServerCluster(image, binds, s.nodeCount)
+	} else {
+		s.startServerNode(image, binds)
+	}
+
 	s.s3Endpoint, s.s3 = s.startMinIO()
 }
 
@@ -153,16 +164,29 @@ func (s *ServerClusterSuite) serverBuildFile(env, defaultPath string) string {
 // startServerNode starts a single-node cluster from image with the host files binds
 // mounts, and connects to it.
 func (s *ServerClusterSuite) startServerNode(image string, binds []string) {
+	node := s.runServerNode(image, binds, serverConf)
+
+	policy := as.NewClientPolicy()
+	policy.Timeout = serverInfoTimeout
+	s.connect(node, policy)
+	s.client.DefaultInfoPolicy.Timeout = serverInfoTimeout
+}
+
+// runServerNode starts a node of image with binds and the configuration conf, and
+// waits until it serves. opts customize the container further.
+func (s *ServerClusterSuite) runServerNode(image string, binds []string, conf string,
+	opts ...testcontainers.ContainerCustomizer,
+) testcontainers.Container {
 	ctx := s.T().Context()
 
-	node, err := testcontainers.Run(ctx, image,
+	opts = append([]testcontainers.ContainerCustomizer{
 		testcontainers.WithExposedPorts("3000/tcp"),
 		testcontainers.WithHostConfigModifier(func(hostConfig *container.HostConfig) {
 			hostConfig.Binds = append(hostConfig.Binds, binds...)
 		}),
 		testcontainers.WithFiles(
 			testcontainers.ContainerFile{
-				Reader:            strings.NewReader(serverConf),
+				Reader:            strings.NewReader(conf),
 				ContainerFilePath: "/etc/aerospike/aerospike.conf",
 				FileMode:          0o644,
 			},
@@ -178,62 +202,60 @@ func (s *ServerClusterSuite) startServerNode(image string, binds []string) {
 				"--preview backup-restore"),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("service ready").WithStartupTimeout(serverStartTimeout)),
-	)
+	}, opts...)
+
+	node, err := testcontainers.Run(ctx, image, opts...)
 	if node != nil {
 		s.terminateOnCleanup(node, "aerospike")
 	}
 
 	s.Require().NoError(err)
 
-	policy := as.NewClientPolicy()
-	policy.Timeout = serverInfoTimeout
-	s.connect(node, policy)
-	s.client.DefaultInfoPolicy.Timeout = serverInfoTimeout
+	return node
 }
 
-// endRunningJobs aborts the backup and restore jobs running on the node, waits for
+// endRunningJobs aborts the backup and restore jobs running on the cluster, waits for
 // them to end, and opens a namespace a restore left closed. A server job outlives the
-// test that started it, so one left running would run into the next test.
+// test that started it, so one left running would run into the next test. Every
+// command goes to every node, so it reaches the principal too.
 //
 // It uses raw info commands, not the library under test.
 func (s *ServerClusterSuite) endRunningJobs() {
 	aborted := make(map[string]bool)
 
+	abortRunning := func(statusCmd string, abortCmd func(job map[string]string) string) (running bool) {
+		for _, answer := range s.infoAll(statusCmd) {
+			for id, job := range statusRows(answer) {
+				if serverJobEnded(job["state"]) {
+					continue
+				}
+
+				running = true
+
+				if !aborted[statusCmd+id] {
+					s.infoAll(abortCmd(job))
+					aborted[statusCmd+id] = true
+				}
+			}
+		}
+
+		return running
+	}
+
 	ok := s.eventually(serverJobTimeout, pollInterval, func() bool {
-		running := false
+		backups := abortRunning("backup-status", func(job map[string]string) string {
+			return "backup-abort:job-id=" + job["job-id"]
+		})
+		restores := abortRunning("restore-status", func(job map[string]string) string {
+			return "restore-abort:namespace=" + job["ns"] + ";job-id=" + job["job-id"]
+		})
 
-		for id, job := range statusRows(s.info("backup-status")) {
-			if serverJobEnded(job["state"]) {
-				continue
-			}
-
-			running = true
-
-			if !aborted[id] {
-				s.info("backup-abort:job-id=" + id)
-				aborted[id] = true
-			}
-		}
-
-		for id, job := range statusRows(s.info("restore-status")) {
-			if serverJobEnded(job["state"]) {
-				continue
-			}
-
-			running = true
-
-			if !aborted[id] {
-				s.info("restore-abort:namespace=" + job["ns"] + ";job-id=" + id)
-				aborted[id] = true
-			}
-		}
-
-		return !running
+		return !backups && !restores
 	})
 	s.Require().True(ok, "jobs still running %s after they were aborted", serverJobTimeout)
 
 	for _, ns := range []string{serverNamespace, otherNamespace} {
-		s.info("restore-open:namespace=" + ns)
+		s.infoAll("restore-open:namespace=" + ns)
 	}
 }
 
@@ -256,10 +278,15 @@ func (s *ServerClusterSuite) truncate(ns string) {
 	s.Require().NoError(s.client.Truncate(nil, ns, "", nil))
 
 	ok := s.eventually(serverJobTimeout, truncatePollInterval, func() bool {
-		stats := ";" + s.info("namespace/"+ns) + ";"
+		for _, answer := range s.infoAll("namespace/" + ns) {
+			stats := ";" + answer + ";"
+			if !strings.Contains(stats, ";truncating=false;") ||
+				!strings.Contains(stats, ";objects=0;") || !strings.Contains(stats, ";tombstones=0;") {
+				return false
+			}
+		}
 
-		return strings.Contains(stats, ";truncating=false;") &&
-			strings.Contains(stats, ";objects=0;") && strings.Contains(stats, ";tombstones=0;")
+		return true
 	})
 	s.Require().True(ok, "namespace %s is not empty %s after a truncate", ns, serverJobTimeout)
 }

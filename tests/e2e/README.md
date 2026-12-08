@@ -77,7 +77,7 @@ security off into local storage, and reads the files back to check what they hol
 
 ## Server-side backup guarantees (planned, part 1)
 
-Status: reviewed by ABS. **Implemented: SB-1 to SB-25, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
+Status: reviewed by ABS. **Implemented: SB-1 to SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in
@@ -171,7 +171,7 @@ P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywher
 | SB-23 | Starting a backup or restore on an unknown namespace is refused with `INVALID_NAMESPACE`. A strict restore into a namespace with truncate state is refused with `FAIL_FORBIDDEN`, and the error holds the server's text "holds truncate state", which ABS matches. `HeldReason` = `truncate-state-live` cannot be reached on one node and moved to SB-26. | `StartBackup`, `StartRestore`; `ResultCode` | strict | P2 | `TestStartRefusals`, with SB-22 |
 | SB-24 | A fuzzy backup started while another fuzzy backup of the same namespace runs is accepted, and both complete with every record. The server has no refusal for it. | `StartBackup` | fuzzy | P2 | `TestBackupAlreadyRunning` |
 | SB-25 | The server answers an abort the same whether the job runs, has ended or was never started, so `AbortBackup` and `AbortRestore` return nil, as their docs say. The status tells the cases apart: an ended job keeps the state it ended in, and an unknown job fails with `ErrNotFound`. The server remembers the abort of an unknown backup and refuses a later start with its ID. It does not remember the abort of an unknown restore: a later start with its ID runs to `COMPLETE`. | `AbortBackup`, `AbortRestore`, `GetBackupStatus`, `GetRestoreStatus` | fuzzy | P2 | `TestAbortEndedOrUnknownJob` |
-| SB-26 | On several nodes, the job status combines every node's answer into one: one state, and record and byte counts summed across nodes. Every node reads every change segment and filters out other nodes' partitions, so `FilteredNotOurs` is reported and the combined counts do not count those records twice. A strict restore held by a truncate on a node other than the principal reports `HeldReason` = `truncate-state-live`, combined across nodes (moved from SB-23). | `GetBackupStatus`, `GetRestoreStatus` | fuzzy | P2 | `TestMultiNodeStatus` (separate multi-node suite) |
+| SB-26 | On two nodes, the job status combines every node's row into one: one state, and the record, byte and partition counts summed across nodes. Records updated while a strict backup's change stream runs make every node of the cold restore read the whole change stream and filter out other nodes' partitions: `FilteredNotOurs` is the change records times the other nodes, and `Total` less `FilteredNotOurs` is the backup's `RecsBackedUp`. `Applied` is exact only up to the updates: a record updated after the base round read it is applied from both copies. | `GetBackupStatus`, `GetRestoreStatus`; `RecsBackedUp`, `RecsBase`, `RecsChangeIncr`, `BytesBackedUp`, `PartitionsOwned`, `Total`, `Applied`, `Filtered`, `FilteredNotOurs` | strict | P2 | `TestMultiNodeStatus` (`TestServerMultiNode`, two nodes) |
 | SB-27 | A running job reports progress that only moves forward. Sampled while a backup runs, slowed with `BackupRPS`: `ProgressPct` stays within 0–100 and never falls, `RecsBackedUp` never falls and ends at the final count, and `RecsPerSec`, `BytesOutPerSec`, `BytesBackedUp` and `RecsReadFailed` parse on every sample. `ProgressPct` is 100 at `COMPLETE`. The same for a restore's `ProgressPct`, slowed with `RestoreRPS`. ABS's running-job state and `TestServerProgress` read these fields. | `GetBackupStatus`, `GetRestoreStatus`; `ProgressPct`, `RecsBackedUp`, `BytesBackedUp`, `RecsPerSec`, `BytesOutPerSec`, `RecsReadFailed` | fuzzy | P1 | `TestRunningJobProgress` |
 
 The values ABS switches on are asserted literally wherever a test observes them, so a rename
@@ -199,6 +199,9 @@ fails here first:
   restore is refused at start once truncate state exists, so `HeldReason` cannot be reached.
   It moved to SB-26.
 - **SB-24:** the plan expected a refusal. The server runs both backups.
+- **SB-26:** `HeldReason` = `truncate-state-live` was moved here from SB-23 but has no test:
+  there is no known way to give one node truncate state that the principal does not see. It
+  is in FINDINGS.md.
 - **SB-16:** the plan said a fresher record is skipped. The node also skips a record whose
   live generation equals the backup's, so `GenerationSkipped` counts the untouched records
   too, and the test pins that.

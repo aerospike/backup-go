@@ -49,6 +49,7 @@ type PlainClusterSuite struct {
 // SetupSuite starts the shared Aerospike node.
 func (s *PlainClusterSuite) SetupSuite() {
 	s.skipSuiteOfOtherShards()
+	s.Require().NoError(pulled())
 	s.startAerospike()
 }
 

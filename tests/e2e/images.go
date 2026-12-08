@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/testcontainers/testcontainers-go"
 	"golang.org/x/sync/errgroup"
@@ -35,6 +36,11 @@ const aerospikeImage = "aerospike/aerospike-server-enterprise:8.1.2.4"
 var testImages = []string{
 	aerospikeImage,
 }
+
+// pulled pulls testImages once per process, for the first suite that starts a
+// container from them. A process that runs no such suite, such as one running only
+// the shard tests, needs no Docker.
+var pulled = sync.OnceValue(func() error { return pullImages(context.Background()) })
 
 // pullImages pulls every image in testImages that is not present yet, all at once.
 //

@@ -19,7 +19,6 @@ package e2e
 import (
 	"fmt"
 	"os"
-	"path"
 	"reflect"
 	"slices"
 	"sort"
@@ -32,21 +31,22 @@ import (
 // ABS_IT_SHARD.
 const envShard = "BACKUP_GO_E2E_SHARD"
 
-// slowTests are the tests a run spends most of its time in, longest first: every
-// strict backup, and the suite with several nodes. They are dealt apart from the
-// others, so that the longest ones land in different shards. A test missing here is
-// dealt with the others: the run is as complete, only less even.
+// slowTests are the tests a run spends most of its time in, longest first, by
+// "<runner>/<method>" name: every strict backup, and the suite with several nodes.
+// They are dealt apart from the others, so that the longest ones land in different
+// shards. A test missing here is dealt with the others: the run is as complete, only
+// less even. TestDealShards fails on an entry that names no test.
 var slowTests = []string{
-	"TestRestoreStrictChain",      // two strict backups, ~100 s
-	"TestAbortRestoreThenOpen",    // strict backup, slowed restore, failed restore, ~78 s
-	"TestMultiNodeStatus",         // two nodes and a strict backup, ~57 s
-	"TestRestoreStrict",           // strict backup, ~47 s
-	"TestRequestOmitsUnsetFields", // strict backup (the server default), ~46 s
-	"TestBackupCompleteStrict",    // strict backup, ~44 s
-	"TestRunningJobProgress",      // slowed backup and restore, ~25 s
-	"TestStartRefusals",           // retried refusals, ~22 s
-	"TestAbortEndedOrUnknownJob",  // retried not-found reads, ~18 s
-	"TestBackupModifiedWindow",    // three pauses, ~15 s
+	"TestServerBackup/TestRestoreStrictChain",      // two strict backups, ~100 s
+	"TestServerBackup/TestAbortRestoreThenOpen",    // strict backup, slowed restore, failed restore, ~78 s
+	"TestServerMultiNode/TestMultiNodeStatus",      // two nodes and a strict backup, ~57 s
+	"TestServerBackup/TestRestoreStrict",           // strict backup, ~47 s
+	"TestServerBackup/TestRequestOmitsUnsetFields", // strict backup and restore (the server default), ~46 s
+	"TestServerBackup/TestBackupCompleteStrict",    // strict backup, ~44 s
+	"TestServerBackup/TestRunningJobProgress",      // slowed backup and restore, ~25 s
+	"TestServerBackup/TestStartRefusals",           // retried refusals, ~22 s
+	"TestServerBackup/TestAbortEndedOrUnknownJob",  // retried not-found reads, ~18 s
+	"TestServerBackup/TestBackupModifiedWindow",    // three pauses, ~15 s
 }
 
 // shard is one of total shares of the tests, and the tests it owns, by
@@ -109,7 +109,7 @@ func dealShards(tests []string, total int) []*shard {
 	var others []string
 
 	for _, test := range tests {
-		if position := slices.Index(slowTests, path.Base(test)); position >= 0 {
+		if position := slices.Index(slowTests, test); position >= 0 {
 			slow[position] = test
 		} else {
 			others = append(others, test)

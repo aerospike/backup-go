@@ -25,8 +25,9 @@
 // 127.0.0.1:3000 and can run at the same time as the other packages.
 //
 // The *_test.go files are the tests. suite_test.go declares the suites and their
-// runners; every other *_test.go file declares only Test* methods, each with a doc
-// comment saying what it checks. README.md lists them all.
+// runners; every other *_test.go file declares Test* methods, each with a doc
+// comment saying what it checks, and the helpers only its tests use. README.md
+// lists the tests.
 //
 // The other files are the infrastructure the tests run on:
 //
@@ -40,8 +41,9 @@
 //	aerospike.go   the plain Aerospike node shared by a suite, and connecting to a node
 //	serverbuild.go ServerClusterSuite: one node of a server build with server-side
 //	               backup, started from an image or a local asd; skipped without one
-//	serverjobs.go  starting, polling and finishing server backup and restore jobs,
-//	               and reading back what a restore wrote
+//	serverjobs.go  starting, polling and finishing server backup jobs, and the lister
+//	serverrestore.go  starting and following server restore jobs the way ABS does
+//	serverdata.go  writing and reading the server node's records, and S3 objects
 //	minio.go       S3 (MinIO), reached by the node and the tests alike
 //	containers.go  container lifecycle shared by the above
 //	images.go      every image the suites use, pulled in parallel by TestMain

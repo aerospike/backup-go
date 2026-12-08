@@ -81,7 +81,7 @@ func (s *ServerBackupSuite) TestRunningJobProgress() {
 	restoreRequest := s.restoreRequest(infomodels.RestorePolicyFuzzy, jobID)
 	restoreRequest.RestoreRPS = progressRPS
 
-	_, restored, seen := s.restore(restoreRequest)
+	restored, seen := s.restore(restoreRequest)
 
 	s.Require().GreaterOrEqual(runningRestoreSamples(seen), 3, "samples taken while the restore ran")
 

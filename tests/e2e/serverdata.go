@@ -19,6 +19,8 @@ package e2e
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
+	"maps"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -99,4 +101,50 @@ func (s *ServerClusterSuite) putObject(key string, body []byte) {
 		Body:   bytes.NewReader(body),
 	})
 	s.Require().NoError(err)
+}
+
+// recordGet returns the record under key in set of serverNamespace, or nil when there
+// is none.
+func (s *ServerClusterSuite) recordGet(set string, key int) *as.Record {
+	s.T().Helper()
+
+	asKey, err := as.NewKey(serverNamespace, set, key)
+	s.Require().NoError(err)
+
+	record, err := s.client.Get(nil, asKey)
+	if errors.Is(err, as.ErrKeyNotFound) {
+		return nil
+	}
+
+	s.Require().NoError(err)
+
+	return record
+}
+
+// putRecord writes bins under key in set of serverNamespace.
+func (s *ServerClusterSuite) putRecord(set string, key int, bins as.BinMap) {
+	s.T().Helper()
+
+	asKey, err := as.NewKey(serverNamespace, set, key)
+	s.Require().NoError(err)
+	s.Require().NoError(s.client.Put(nil, asKey, bins))
+}
+
+// updateRecords writes a new value into the first n of records, and returns records
+// as they are then.
+func (s *ServerClusterSuite) updateRecords(records []seededRecord, n int) []seededRecord {
+	s.T().Helper()
+
+	updated := append([]seededRecord(nil), records...)
+
+	for i := range updated[:n] {
+		bins := maps.Clone(updated[i].bins)
+
+		bins[binValue] = -bins[binValue].(int64) - 1
+		updated[i].bins = bins
+
+		s.Require().NoError(s.client.Put(nil, updated[i].key, bins))
+	}
+
+	return updated
 }

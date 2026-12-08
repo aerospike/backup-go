@@ -41,11 +41,11 @@ func (s *ServerClusterSuite) storagePath() string {
 	return runner + "-" + method
 }
 
-// requestCommon returns the fields every request shares: namespace ns, stored in the
-// test's folder of the MinIO bucket.
-func (s *ServerClusterSuite) requestCommon(ns string) infomodels.RequestCommon {
+// requestCommon returns the fields every request shares: serverNamespace, stored in
+// the test's folder of the MinIO bucket.
+func (s *ServerClusterSuite) requestCommon() infomodels.RequestCommon {
 	return infomodels.RequestCommon{
-		Namespace: ns,
+		Namespace: serverNamespace,
 		Storage:   infomodels.StorageTypeAWSS3,
 		Path:      s.storagePath(),
 		Bucket:    s3Bucket,
@@ -59,7 +59,7 @@ func (s *ServerClusterSuite) requestCommon(ns string) infomodels.RequestCommon {
 // nothing else set.
 func (s *ServerClusterSuite) backupRequest(policy infomodels.BackupPolicy) *infomodels.RequestBackup {
 	return &infomodels.RequestBackup{
-		RequestCommon: s.requestCommon(serverNamespace),
+		RequestCommon: s.requestCommon(),
 		Policy:        policy,
 	}
 }
@@ -131,10 +131,12 @@ func (s *ServerClusterSuite) waitBackupFinishTime(jobID string) *infomodels.Resp
 	})
 }
 
-// backupEnded reports whether state is one a backup job ends in.
+// backupEnded reports whether state is one a backup job ends in. FAILED is not: it
+// means a node failed, and the job goes on to ABORTED once the principal aborts it on
+// every node, or still to COMPLETE if it can commit anyway.
 func backupEnded(state infomodels.BackupState) bool {
 	return slices.Contains([]infomodels.BackupState{
-		infomodels.BackupStateComplete, infomodels.BackupStateFailed, infomodels.BackupStateAborted,
+		infomodels.BackupStateComplete, infomodels.BackupStateAborted,
 	}, state)
 }
 

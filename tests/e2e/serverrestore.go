@@ -27,7 +27,7 @@ import (
 func (s *ServerClusterSuite) restoreRequest(policy infomodels.RestorePolicy, backupIDs ...string,
 ) *infomodels.RequestRestore {
 	return &infomodels.RequestRestore{
-		RequestCommon: s.requestCommon(serverNamespace),
+		RequestCommon: s.requestCommon(),
 		BackupIDs:     strings.Join(backupIDs, ","),
 		Policy:        policy,
 	}

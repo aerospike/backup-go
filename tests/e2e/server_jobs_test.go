@@ -30,9 +30,10 @@ import (
 const slowBackupRPS = 50
 
 // TestBackupServerFailure is SB-11: a backup the server cannot carry out, into a
-// bucket that does not exist, ends as FAILED with a non-empty ErrorReason, which the
-// status passes on as the node reports it. A failure is not an abort, so AbortOrigin
-// stays empty. The wording of the reason is the server's and is not pinned.
+// bucket that does not exist, ends as ABORTED with AbortOrigin server and a non-empty
+// ErrorReason, which the status passes on as the node reports it. The node first
+// reports FAILED; the principal then aborts the job on every node. The wording of the
+// reason is the server's and is not pinned.
 func (s *ServerBackupSuite) TestBackupServerFailure() {
 	s.seedRecordsIn(serverNamespace, setName, 10)
 
@@ -42,8 +43,8 @@ func (s *ServerBackupSuite) TestBackupServerFailure() {
 	jobID := s.startBackup(request)
 	status := s.waitBackupEnded(jobID)
 
-	s.Equal(infomodels.BackupStateFailed, status.State)
-	s.Empty(status.AbortOrigin, "a failure is not an abort")
+	s.Equal(infomodels.BackupStateAborted, status.State)
+	s.Equal(infomodels.AbortOriginServer, status.AbortOrigin)
 	s.Require().NotEmpty(status.ErrorReason)
 	s.Contains(s.info("backup-status:job-id="+jobID), status.ErrorReason, "the reason as the node reports it")
 }

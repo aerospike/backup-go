@@ -132,7 +132,7 @@ func (s *ServerBackupSuite) TestBackupSettingsEcho() {
 func (s *ServerBackupSuite) TestRequestOmitsUnsetFields() {
 	records := s.seedRecordsIn(serverNamespace, setName, 20)
 
-	_, status := s.backUp(&infomodels.RequestBackup{RequestCommon: s.requestCommon(serverNamespace)})
+	_, status := s.backUp(&infomodels.RequestBackup{RequestCommon: s.requestCommon()})
 
 	s.Equal(infomodels.BackupPolicyStrict, status.Policy)
 	s.Equal(infomodels.ConsistencyStrict, status.AchievedConsistency)

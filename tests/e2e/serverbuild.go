@@ -18,6 +18,7 @@ package e2e
 
 import (
 	_ "embed"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,6 +46,10 @@ const (
 	// envFeaturesConf is the path of the Enterprise feature key file asd starts with.
 	// It defaults to defaultFeaturesConf under the home directory.
 	envFeaturesConf = "BACKUP_GO_E2E_FEATURES_CONF"
+
+	// envRequireServer, set to 1, makes a missing server build fail the suite instead of
+	// skipping it. CI sets it, so that no guarantee goes unchecked without notice.
+	envRequireServer = "BACKUP_GO_E2E_REQUIRE_SERVER"
 
 	defaultServerBinary = "work/aerospike-server/target/Linux-%s/bin/asd"
 	defaultFeaturesConf = "work/aerospike-server-enterprise/etc/features.conf"
@@ -158,7 +163,12 @@ func (s *ServerClusterSuite) serverBuildFile(env, defaultPath string) string {
 	}
 
 	if _, err := os.Stat(file); err != nil { //nolint:gosec // the developer names the file to run
-		s.T().Skipf("server build file %s not found (set %s to its path): %v", file, env, err)
+		msg := fmt.Sprintf("server build file %s not found (set %s to its path): %v", file, env, err)
+		if os.Getenv(envRequireServer) == "1" {
+			s.T().Fatalf("%s; %s=1 requires the server build", msg, envRequireServer)
+		}
+
+		s.T().Skip(msg)
 	}
 
 	return file

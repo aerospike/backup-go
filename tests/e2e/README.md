@@ -143,6 +143,11 @@ without them. The node runs with `--preview backup-restore` and a config whose n
 are on file devices, since fuzzy restore needs SSD storage. MinIO is reached by the node and
 the tests at the host's LAN address. This all mirrors ABS's `test/integration/serverbuild.go`.
 
+`BACKUP_GO_E2E_REQUIRE_SERVER=1` makes a missing server build fail the suites instead of
+skipping them. The `E2E tests` workflow (`.github/workflows/e2e-test.yml`) sets it, with the
+newest preview image of the server branch from JFrog, and runs the package at 8 shards. Run it
+by hand with `runs` above 1 to repeat the package and count each test's failures.
+
 Run only this suite with:
 
 ```bash

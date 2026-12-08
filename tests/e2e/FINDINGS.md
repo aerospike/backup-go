@@ -38,7 +38,7 @@ the local asd build.
 
 | ID | Finding |
 |----|---------|
-| C1 | `TestServerBackup` skips on every pull request: no workflow sets `BACKUP_GO_E2E_*`, so the feature key is not found (`serverbuild.go:146`). No SB guarantee is enforced. The skip is silent |
+| C1 | The `E2E tests` workflow runs the server suites with `BACKUP_GO_E2E_REQUIRE_SERVER=1`, so they fail instead of skipping, but it cannot pull the server image until a repository admin sets up JFrog OIDC for this repository and the `FEATURES_CONF` secret (see the workflow's header). Until then the job fails at the JFrog step. `make coverage` still skips them |
 | C2 | `make coverage` gives each package 10 minutes. *Run:* the e2e package takes about 9 min serial on the local asd (server suite 455 s, two-node suite 57 s, scan suite 13 s), over the budget for a package once the server suite runs there. `make test-e2e E2E_SHARDS=8` takes 2 min 18 s; it needs its own CI job |
 | C3 | Two strict backups are avoidable: SB-2 can read SB-14's backup, and SB-20 can use SB-4's request |
 

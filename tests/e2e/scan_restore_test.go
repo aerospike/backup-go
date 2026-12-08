@@ -138,23 +138,41 @@ func (s *ScanBackupSuite) TestRestoreUnique() {
 	}
 }
 
-// TestRestoreReplace is SR-2: RecordExistsAction REPLACE, ABS's replace option, writes
-// each record whole, so a bin added since the backup is gone. UPDATE, the client's
-// default that the library uses when WritePolicy is nil, merges the backup's bins into
-// the live record, so the added bin stays. Both without the generation check, which
-// would keep the updated records out (SR-3).
+// TestRestoreReplace is SR-2: RecordExistsAction REPLACE writes each record whole, so
+// a bin added since the backup is gone. ABS's replace keeps its generation check
+// (REPLACE, EXPECT_GEN_GT, SendKey): of 20 records, the 5 whose live generation is
+// lower than the backup's are replaced whole, and the 15 whose live generation is equal
+// or higher are left as they are, added bin included, counted by RecordsFresher. With
+// GenerationPolicy NONE, ABS's replace with no-generation, every record is replaced.
+// UPDATE, the client's default that the library uses when WritePolicy is nil, merges
+// the backup's bins into the live record, so the added bin stays. All on both writers.
 func (s *ScanBackupSuite) TestRestoreReplace() {
 	const added = "added"
 
 	replaced := s.seedWriterSets("sr2-replace")
 	merged := s.seedWriterSets("sr2-update")
+	checked := s.seedWriterSets("sr2-checked")
+
+	// Before the backup, records 0 to 4 of each checked set are updated to generation
+	// 4, and the backup holds them as they are then.
+	backedUp := make(map[string][]seededRecord)
+
+	for set, records := range checked {
+		current := records[:5]
+		for range 3 {
+			current = s.updateValues(current)
+		}
+
+		backedUp[set] = append(current, records[5:]...)
+	}
+
 	dir, _ := s.backupToDir(newBackupConfig())
 
 	for _, w := range restoreWriters {
 		s.Run(w.name+" replace", func() {
 			set := "sr2-replace-" + w.name
 			records := replaced[set]
-			s.putRecords(records[:5], nil, as.BinMap{added: int64(1)})
+			s.putRecords(records[:5], as.BinMap{added: int64(1)})
 
 			policy := absWritePolicy()
 			policy.RecordExistsAction = as.REPLACE
@@ -166,10 +184,40 @@ func (s *ScanBackupSuite) TestRestoreReplace() {
 			s.EqualValues(len(records), stats.GetRecordsInserted())
 		})
 
+		s.Run(w.name+" replace with the generation check", func() {
+			set := "sr2-checked-" + w.name
+			records := backedUp[set]
+
+			// Records 0 to 4 are rewritten at generation 1, below the backup's 4;
+			// records 5 to 9 gain a bin, to generation 2, above the backup's 1.
+			s.deleteRecords(records[:5])
+			s.putRecords(records[:5], as.BinMap{added: int64(1)})
+			s.putRecords(records[5:10], as.BinMap{added: int64(1)})
+
+			want := make([]seededRecord, len(records))
+			for i, r := range records {
+				bins := maps.Clone(r.bins)
+				if i >= 5 && i < 10 {
+					bins[added] = int64(1)
+				}
+
+				want[i] = seededRecord{key: r.key, bins: bins}
+			}
+
+			policy := absWritePolicy()
+			policy.RecordExistsAction = as.REPLACE
+
+			stats := s.restoreFromDir(writerRestoreConfig(set, w.disableBatch, policy), dir)
+
+			s.assertHolds(namespace, set, want)
+			s.EqualValues(5, stats.GetRecordsInserted(), "inserted")
+			s.EqualValues(15, stats.GetRecordsFresher(), "fresher")
+		})
+
 		s.Run(w.name+" update", func() {
 			set := "sr2-update-" + w.name
 			records := merged[set]
-			s.putRecords(records[:5], nil, as.BinMap{added: int64(1)})
+			s.putRecords(records[:5], as.BinMap{added: int64(1)})
 
 			want := make([]seededRecord, len(records))
 			for i, r := range records {

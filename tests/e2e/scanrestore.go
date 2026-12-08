@@ -152,11 +152,11 @@ func (s *Suite) backupSize(dir string) int {
 }
 
 // putRecords writes bins into the records with the user keys of records, in ns.
-func (s *Suite) putRecords(records []seededRecord, policy *as.WritePolicy, bins as.BinMap) {
+func (s *Suite) putRecords(records []seededRecord, bins as.BinMap) {
 	s.T().Helper()
 
 	for _, r := range records {
-		s.Require().NoError(s.client.Put(policy, r.key, bins))
+		s.Require().NoError(s.client.Put(nil, r.key, bins))
 	}
 }
 

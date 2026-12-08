@@ -40,13 +40,14 @@ and T6 was seen failing once against a staged broken condition.
 ## Repeated runs
 
 The whole package, five times in a row at 8 shards (`make test-e2e E2E_SHARDS=8`), against the
-local asd build, 2026-12-08: on `61258fd` (135 to 137 s a run), and again on `bc42a73` after the
-step 4 changes (134 to 138 s a run).
+local asd build, 2026-12-08: on `61258fd` (135 to 137 s a run); on `bc42a73` after the step 4
+changes (134 to 138 s); and on `b878887` with SR-1 to SR-12 (131 to 141 s). SR-2's case "replace
+with the generation check" came after, and passed 5 of 5 on its own.
 
-| Test | Failed on `61258fd` | Failed on `bc42a73` | Cause | Now |
-|------|--------|--------|-------|-----|
-| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | skipped | the restore completed without the index (S2); the next full run polled 180 s and it never came | index check skipped, pointing at S2 |
-| every other test | 0 of 5 | 0 of 5 | | |
+| Test | Failed on `61258fd` | Failed on `bc42a73` | Failed on `b878887` | Cause | Now |
+|------|--------|--------|--------|-------|-----|
+| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | skipped | index check skipped | the restore completed without the index (S2); the next full run polled 180 s and it never came | index check skipped, pointing at S2 |
+| every other test | 0 of 5 | 0 of 5 | 0 of 5 | | |
 
 CI repeats the runs with the `runs` input of the `E2E tests` workflow (`workflow_dispatch`).
 

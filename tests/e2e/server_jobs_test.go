@@ -31,9 +31,10 @@ const slowBackupRPS = 50
 
 // TestBackupServerFailure is SB-11: a backup the server cannot carry out, into a
 // bucket that does not exist, ends as ABORTED with AbortOrigin server and a non-empty
-// ErrorReason, which the status passes on as the node reports it. The node first
-// reports FAILED; the principal then aborts the job on every node. The wording of the
-// reason is the server's and is not pinned.
+// ErrorReason, which the status passes on as the node reports it. The node may report
+// FAILED first, until the principal aborts the job on every node; that state lasts
+// less than a poll and is not asserted. The wording of the reason is the server's and
+// is not pinned.
 func (s *ServerBackupSuite) TestBackupServerFailure() {
 	s.seedRecordsIn(serverNamespace, setName, 10)
 

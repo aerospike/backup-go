@@ -36,6 +36,10 @@ const (
 // COMPLETE ProgressPct is 100 and Applied is every record. ABS's
 // running-job state and TestServerProgress read these fields.
 //
+// While each job runs, its progress takes at least two values strictly between 0 and
+// 100, and RecsPerSec is positive and at most twice the rate limit. A backup's
+// BytesInPerSec is positive too.
+//
 // One node only: the server's percentage may fall when a node joins or leaves the
 // cluster, which is not covered here.
 func (s *ServerBackupSuite) TestRunningJobProgress() {
@@ -76,6 +80,27 @@ func (s *ServerBackupSuite) TestRunningJobProgress() {
 	s.InDelta(100.0, final.ProgressPct, 0.001)
 	s.Equal(uint64(len(records)), final.RecsBackedUp)
 
+	var running []float64
+
+	var maxRecsPerSec, maxBytesInPerSec, maxBytesOutPerSec uint64
+
+	for _, status := range samples {
+		if backupEnded(status.State) {
+			continue
+		}
+
+		running = append(running, status.ProgressPct)
+		maxRecsPerSec = max(maxRecsPerSec, status.RecsPerSec)
+		maxBytesInPerSec = max(maxBytesInPerSec, status.BytesInPerSec)
+		maxBytesOutPerSec = max(maxBytesOutPerSec, status.BytesOutPerSec)
+	}
+
+	s.assertProgressMoves(running, "backup")
+	s.Positive(maxRecsPerSec, "RecsPerSec while the backup ran")
+	s.LessOrEqual(maxRecsPerSec, uint64(2*progressRPS), "RecsPerSec above twice BackupRPS")
+	s.Positive(maxBytesInPerSec, "BytesInPerSec while the backup ran")
+	s.T().Logf("backup: max BytesOutPerSec %d while running", maxBytesOutPerSec)
+
 	s.emptyNamespace(serverNamespace)
 
 	restoreRequest := s.restoreRequest(infomodels.RestorePolicyFuzzy, jobID)
@@ -100,6 +125,38 @@ func (s *ServerBackupSuite) TestRunningJobProgress() {
 
 	s.Equal(uint64(len(records)), restored.Applied)
 	s.InDelta(100.0, restored.ProgressPct, 0.001, "restore progress at COMPLETE")
+
+	var restoring []float64
+
+	var maxApplyRate uint64
+
+	for _, status := range seen {
+		if status.State == infomodels.RestoreStateActive {
+			restoring = append(restoring, status.ProgressPct)
+			maxApplyRate = max(maxApplyRate, status.RecsPerSec)
+		}
+	}
+
+	s.assertProgressMoves(restoring, "restore")
+	s.Positive(maxApplyRate, "RecsPerSec while the restore ran")
+	s.LessOrEqual(maxApplyRate, uint64(2*progressRPS), "RecsPerSec above twice RestoreRPS")
+}
+
+// assertProgressMoves requires the progress a job reported while it ran to pass
+// through values strictly between 0 and 100, at least two of them, so it moves while
+// the job runs rather than jumping from 0 to 100 at the end.
+func (s *ServerBackupSuite) assertProgressMoves(running []float64, job string) {
+	s.T().Helper()
+
+	between := make(map[float64]bool)
+
+	for _, pct := range running {
+		if pct > 0 && pct < 100 {
+			between[pct] = true
+		}
+	}
+
+	s.GreaterOrEqualf(len(between), 2, "%s progress while running: %v", job, running)
 }
 
 // runningBackupSamples counts the samples taken before the backup ended.

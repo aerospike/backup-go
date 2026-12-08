@@ -84,7 +84,8 @@ func (s *ServerBackupSuite) assertRefused(err error, code types.ResultCode) {
 }
 
 // TestBackupAlreadyRunning is SB-24: a fuzzy backup started while another fuzzy backup
-// of the same namespace runs is accepted, and both complete with every record.
+// of the same namespace runs is accepted, and both complete with every record. The
+// first, slowed with BackupRPS, is still running when the second ends.
 func (s *ServerBackupSuite) TestBackupAlreadyRunning() {
 	const records = 200
 
@@ -103,6 +104,11 @@ func (s *ServerBackupSuite) TestBackupAlreadyRunning() {
 	second, secondStatus := s.backUp(s.backupRequest(infomodels.BackupPolicyFuzzy))
 	s.NotEqual(first, second)
 	s.EqualValues(records, secondStatus.RecsBackedUp)
+
+	overlapping, err := s.serverInfo().GetBackupStatus(s.T().Context(), first)
+	s.Require().NoError(err)
+	s.Falsef(backupEnded(overlapping.State), "the first backup ended (%s) before the second did, so they did not overlap",
+		overlapping.State)
 
 	firstStatus := s.waitBackupEnded(first)
 	s.Equal(infomodels.BackupStateComplete, firstStatus.State)

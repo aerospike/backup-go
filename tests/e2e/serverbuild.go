@@ -22,7 +22,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -272,9 +271,11 @@ func (s *ServerClusterSuite) endRunningJobs() {
 	}
 }
 
-// serverJobEnded reports whether state is one a server job ends in.
+// serverJobEnded reports whether state is one a server job ends in. FAILED is not: a
+// node reports it until the principal aborts the job on every node, so a failed job is
+// aborted here like a running one.
 func serverJobEnded(state string) bool {
-	return slices.Contains([]string{"COMPLETE", "FAILED", "ABORTED"}, state)
+	return state == "COMPLETE" || state == "ABORTED"
 }
 
 // emptyNamespace removes every record and tombstone of ns with a truncate, and then

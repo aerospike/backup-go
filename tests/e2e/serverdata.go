@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"io"
 	"maps"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
@@ -101,6 +102,24 @@ func (s *ServerClusterSuite) putObject(key string, body []byte) {
 		Body:   bytes.NewReader(body),
 	})
 	s.Require().NoError(err)
+}
+
+// getObject returns the body of the object key in s3Bucket.
+func (s *ServerClusterSuite) getObject(key string) []byte {
+	ctx := s.T().Context()
+
+	out, err := s.s3.GetObject(ctx, &awsS3.GetObjectInput{
+		Bucket: aws.String(s3Bucket),
+		Key:    aws.String(key),
+	})
+	s.Require().NoError(err)
+
+	defer out.Body.Close()
+
+	body, err := io.ReadAll(out.Body)
+	s.Require().NoError(err)
+
+	return body
 }
 
 // recordGet returns the record under key in set of serverNamespace, or nil when there

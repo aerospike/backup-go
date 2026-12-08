@@ -126,18 +126,40 @@ func (s *ServerBackupSuite) TestBackupSettingsEcho() {
 	s.Equal(infomodels.BackupPolicyFuzzy, status.Policy)
 }
 
-// TestRequestOmitsUnsetFields is SB-4 end to end: a backup request with every optional
-// field unset, the policy included, is accepted and completes with the server's
-// default policy, strict. That the command leaves each unset field out is pinned by
-// TestInfoCommands_UnsetFieldsOmitted in pkg/asinfo.
+// TestRequestOmitsUnsetFields is SB-4 end to end: a backup request and a restore
+// request that set only what the server cannot do without are accepted and complete
+// with the server's defaults. That is the namespace, the storage type, the bucket, the
+// region (the server refuses an S3 request without one: "missing 's3-region'") and,
+// for MinIO, the endpoint. With no path the backup goes to the root of the bucket, and
+// with no profile the node reads the default profile. Both default to the strict policy: the restore clears the namespace, so a
+// record written after the backup is gone. That the command leaves each unset field
+// out is pinned by TestInfoCommands_UnsetFieldsOmitted in pkg/asinfo.
 func (s *ServerBackupSuite) TestRequestOmitsUnsetFields() {
 	records := s.seedRecordsIn(serverNamespace, setName, 20)
 
-	_, status := s.backUp(&infomodels.RequestBackup{RequestCommon: s.requestCommon()})
+	common := infomodels.RequestCommon{
+		Namespace: serverNamespace,
+		Storage:   infomodels.StorageTypeAWSS3,
+		Bucket:    s3Bucket,
+		Region:    s3Region,
+		Endpoint:  s.s3Endpoint,
+	}
+
+	jobID, status := s.backUp(&infomodels.RequestBackup{RequestCommon: common})
 
 	s.Equal(infomodels.BackupPolicyStrict, status.Policy)
 	s.Equal(infomodels.ConsistencyStrict, status.AchievedConsistency)
 	s.GreaterOrEqual(status.RecsBackedUp, uint64(len(records)))
+	s.NotEmpty(s.objectKeys(jobID+"/"), "no backup %s at the root of the bucket", jobID)
+
+	s.putRecord(otherSetName, 0, as.BinMap{binID: int64(0)})
+
+	restored, _ := s.restore(&infomodels.RequestRestore{RequestCommon: common, BackupIDs: jobID})
+
+	s.Equal(infomodels.RestoreKindCold, restored.Kind, "the default policy, strict, restores cold")
+	s.EqualValues(len(records), restored.Applied)
+	s.assertNamespaceHolds(setName, records)
+	s.assertNamespaceHolds(otherSetName, nil)
 }
 
 // TestBackupBestEffortFallback is SB-28: a best-effort backup whose filter expression

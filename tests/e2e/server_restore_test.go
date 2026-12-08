@@ -320,16 +320,18 @@ func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 	s.Require().NoError(info.AbortRestore(ctx, serverNamespace, jobID))
 
 	aborted := s.pollRestore(serverNamespace, jobID, func(status *infomodels.ResponseRestoreState) bool {
-		return status.State != infomodels.RestoreStateActive && status.State != infomodels.RestoreStateAborting
+		return restoreEnded(status.State)
 	})
 	s.Require().Equal(infomodels.RestoreStateAborted, aborted.State)
 	s.Equal(infomodels.AbortOriginOperator, aborted.AbortOrigin)
 	s.NotEqual(infomodels.NamespaceStateNone, aborted.NsState, "an aborted cold restore keeps the namespace gated")
 
-	s.Require().NoError(info.OpenRestore(ctx, serverNamespace))
-
 	key, err := as.NewKey(serverNamespace, setName, progressRecords)
 	s.Require().NoError(err)
+
+	s.assertWriteRefused(key)
+
+	s.Require().NoError(info.OpenRestore(ctx, serverNamespace))
 
 	writable := s.eventually(serverJobTimeout, pollInterval, func() bool {
 		return s.client.Put(nil, key, as.BinMap{binID: int64(progressRecords)}) == nil
@@ -349,12 +351,13 @@ func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 				return false
 			}
 
-			return status.State == infomodels.RestoreStateComplete || status.State == infomodels.RestoreStateAborted
+			return restoreEnded(status.State)
 		})
 		s.Require().Equal(infomodels.RestoreStateAborted, ended.State, "the restore of a corrupt backup")
 		s.Equal(infomodels.AbortOriginServer, ended.AbortOrigin)
 		s.NotEmpty(ended.ErrorReason)
 		s.NotEqual(infomodels.NamespaceStateNone, ended.NsState, "a failed cold restore keeps the namespace gated")
+		s.assertWriteRefused(key)
 
 		s.Require().NoError(info.OpenRestore(ctx, serverNamespace))
 
@@ -363,6 +366,19 @@ func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 		})
 		s.True(opened, "the namespace takes no writes after OpenRestore")
 	})
+}
+
+// assertWriteRefused requires a write of key to fail: its namespace is gated by a
+// restore. The write is tried once.
+func (s *ServerBackupSuite) assertWriteRefused(key *as.Key) {
+	s.T().Helper()
+
+	policy := as.NewWritePolicy(0, 0)
+	policy.MaxRetries = 0
+
+	err := s.client.Put(policy, key, as.BinMap{binID: int64(progressRecords)})
+	s.Require().Error(err, "the gated namespace took a write")
+	s.T().Logf("write to the gated namespace: %v", err)
 }
 
 // corruptSegments overwrites every data segment of the backup jobID with bytes that

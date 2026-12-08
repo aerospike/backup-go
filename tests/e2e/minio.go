@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -101,10 +102,17 @@ func s3Client(ctx context.Context, s *Suite, endpoint string) *awsS3.Client {
 	})
 }
 
-// awsCredentials is the shared credentials file the node reads s3Profile from.
+// awsCredentials is the shared credentials file the node reads s3Profile from. It
+// holds the default profile too, for a request that names none.
 func awsCredentials() string {
-	return fmt.Sprintf("[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n",
-		s3Profile, minioRootUser, minioRootPassword)
+	var file strings.Builder
+
+	for _, profile := range []string{s3Profile, "default"} {
+		fmt.Fprintf(&file, "[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n",
+			profile, minioRootUser, minioRootPassword)
+	}
+
+	return file.String()
 }
 
 // hostLANAddress returns the address this host routes outbound traffic from.

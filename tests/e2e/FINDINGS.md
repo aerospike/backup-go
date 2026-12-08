@@ -6,7 +6,8 @@ what works; everything here is fixed or documented later.
 Status: `open` until someone decides `fix` or `document`.
 
 Reviewed at `5805a86`, 2026-12-08, by reading. Rows marked *run* were corrected from runs against
-the local asd build.
+the local asd build. T1, T2, T3, T6, T7 and T10 were closed by stronger tests; each of T1, T2, T3
+and T6 was seen failing once against a staged broken condition.
 
 ## Library
 
@@ -18,27 +19,40 @@ the local asd build.
 | L4 | `parseInfoFields` drops parse errors and missing keys, so a status field the server stops sending reads as zero | `pkg/asinfo/models/job_status.go:153-159` | open |
 | L5 | The `BackupPolicyBestEffort` doc says best-effort falls back to fuzzy after a failure. It does not say that a filter expression reading the clock (TTL, time since update) always commits it fuzzy from the base scan, which SB-28 shows | `pkg/asinfo/models/requests.go:24-27`, SB-28 | open |
 
+## Server behaviour ABS reports
+
+| ID | Finding | Evidence | Status |
+|----|---------|----------|--------|
+| S1 | A fuzzy restore of a strict chain counts each tombstone copy in `Deletes`: 20 for the 10 durable deletes of SB-32's incremental backup, which holds one copy per round that read it. The strict restore of the same chain counts 10. ABS reports `Deletes`, so a fuzzy chain restore over-reports deletes by up to the number of rounds | SB-15 (10), SB-32 (*run:* 20); SB-32 asserts 10 ≤ `Deletes` ≤ 20 | open |
+| S2 | A fuzzy server restore can report `COMPLETE` without recreating a secondary index the backup holds, while it does recreate the UDF. SB-9 "with" failed in 4 of 6 full 8-shard runs: 3 of 5 read the index once at `COMPLETE`, and 1 more polled `sindex-list` for 180 s and the index never came. The restore status showed nothing unusual (Total = Applied = 20, no error). Before the restore the test drops the index, waits until `sindex-list` no longer shows it, restores the backup without the index, and drops it once more (already gone). *Probe:* SB-9 alone passed 12 of 12, four at a time and then eight at a time, four of those eight waiting 10 s after the drop. So it was not reproduced outside the full run, and whether it needs a recent drop of the index or also hits an index the node never had is unknown. Not SERVER-2448, which is the index count missing from the status. SB-9 "with" is skipped with a pointer here | SB-9, `TestBackupNoIndexesNoUDFs`; repeated runs below | open |
+
 ## Tests that pass without proving the guarantee
 
 | ID | Guarantee | Finding |
 |----|-----------|---------|
-| T1 | SB-27 | `RecsPerSec` and `BytesOutPerSec` are never read. "Parse on every sample" cannot fail (L4). The monotonic checks pass if progress sits at 0 and jumps to 100 |
-| T2 | SB-20 | "Stays gated" checks only `NsState != NONE`; no write is tried before `OpenRestore`, so the test passes if the namespace was never closed |
-| T3 | SB-24 | 200 records at 50 rps is about 4 s. The first job is checked as running only before the second start, so the overlap is not asserted. *Run:* the second backup takes under 1 s and the first ends after it, in 2 of 2 runs, but no assertion checks the first was still running when the second ended |
-| T4 | SB-11 | "`FAILED` comes first" is not asserted; only the final state is checked. *Run:* a probe read `FAILED` at 0.3 s and `ABORTED`/server later, so it happens, but a test reading it would race the abort |
+| T4 | SB-11 | "`FAILED` comes first" cannot be asserted: *run:* a probe read `FAILED` at 0.3 s and `ABORTED`/server later, so it happens, but it lasts less than a poll. The test and its row now say it "may" come first |
 | T5 | SB-22 | A job ID returned with `ErrOutcomeUnknown` has no real-node test; only the unit tests in `pkg/asinfo` cover it. (The `errors.As` clause is gone from the row: a server answer is not an `*as.AerospikeError`, and the row now names `asinfo.ResultCode`) |
-| T6 | SB-10 | `> 0` objects under `config/`; the negative is a 5 s window |
-| T7 | SB-4  | The end-to-end request sets `Path`, `Bucket`, `Region`, `Profile` and `Endpoint`, so it is not "every optional field unset". No restore request end to end |
 | T8 | SB-3  | Three fields, not "every non-zero setting" |
 | T9 | SB-9  | `NoIndexes` and `NoUDFs` are tested only together |
-| T10 | Restore helpers | `serverJobEnded` stops at `FAILED`, so `endRunningJobs` does not abort a failed job before the next test (`serverbuild.go:241`). `restore()` fails the test at `FAILED` (`serverrestore.go:52`): right for a restore expected to complete, since a failed restore only goes on to `ABORTED`, but it reports the node's first answer rather than the final one. The two polls in `TestAbortRestoreThenOpen` (`server_restore_test.go:275,282`) would fail if an operator abort passed through `FAILED`; *run:* not seen in 3 runs. Backup polling is right |
 | T11 | README | The literal-values list names `BackupState` `FAILED`, `RestoreState` `FAILED`/`ABORTING` and `NamespaceState` `PREPARING`; no test observes them |
+
+## Repeated runs
+
+The whole package, five times in a row at 8 shards (`make test-e2e E2E_SHARDS=8`), on `61258fd`
+against the local asd build, 2026-12-08. Each run took 135 to 137 s.
+
+| Test | Failed | Cause | Now |
+|------|--------|-------|-----|
+| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | the restore completed without the index (S2); the next full run polled 180 s and it never came | skipped, pointing at S2 |
+| every other test | 0 of 5 | | |
+
+CI repeats the runs with the `runs` input of the `E2E tests` workflow (`workflow_dispatch`).
 
 ## Not run in CI
 
 | ID | Finding |
 |----|---------|
-| C1 | The `E2E tests` workflow runs the server suites with `BACKUP_GO_E2E_REQUIRE_SERVER=1`, so they fail instead of skipping, but it cannot pull the server image until a repository admin sets up JFrog OIDC for this repository and the `FEATURES_CONF` secret (see the workflow's header). Until then the job fails at the JFrog step. `make coverage` still skips them |
+| C1 | The `E2E tests` workflow runs the server suites with `BACKUP_GO_E2E_REQUIRE_SERVER=1`, so they fail instead of skipping. *Run* on `61258fd`: the JFrog login works on a push and the image search reaches `docker pull`, which fails with "invalid reference format" because the registry is empty. Two things are missing, both for a repository admin: the repository variable `JF_ARTIFACTORY_REGISTRY_URL` (ABS uses `aerospike.jfrog.io`) and the secret `FEATURES_CONF`. Until both are set the job fails on every push; that is intended. `make coverage` still skips the server suites |
 | C2 | `make coverage` gives each package 10 minutes. *Run:* the e2e package takes about 9 min serial on the local asd (server suite 455 s, two-node suite 57 s, scan suite 13 s), over the budget for a package once the server suite runs there. `make test-e2e E2E_SHARDS=8` takes 2 min 18 s; it needs its own CI job |
 | C3 | Two strict backups are avoidable: SB-2 can read SB-14's backup, and SB-20 can use SB-4's request |
 

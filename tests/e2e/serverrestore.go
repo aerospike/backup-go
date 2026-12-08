@@ -49,19 +49,27 @@ func (s *ServerClusterSuite) restore(request *infomodels.RequestRestore,
 	final = s.pollRestore(request.Namespace, jobID, func(status *infomodels.ResponseRestoreState) bool {
 		seen = append(seen, status)
 
-		s.Require().NotEqualf(infomodels.RestoreStateFailed, status.State, "restore %s: %s", jobID, status.ErrorReason)
-		s.Require().NotEqualf(infomodels.RestoreStateAborted, status.State, "restore %s: %s", jobID, status.ErrorReason)
-
 		if status.Clear == infomodels.ClearStateRequired {
 			s.Require().NoError(s.serverInfo().ClearRestoreStorage(ctx, request.Namespace, jobID))
 
 			return false
 		}
 
-		return status.State == infomodels.RestoreStateComplete && status.NsState == infomodels.NamespaceStateNone
+		if status.State == infomodels.RestoreStateComplete {
+			return status.NsState == infomodels.NamespaceStateNone
+		}
+
+		return restoreEnded(status.State)
 	})
+	s.Require().Equalf(infomodels.RestoreStateComplete, final.State, "restore %s: %s", jobID, final.ErrorReason)
 
 	return final, seen
+}
+
+// restoreEnded reports whether state is one a restore job ends in. FAILED is not: it
+// lasts only until the principal aborts the job on every node, which ends it ABORTED.
+func restoreEnded(state infomodels.RestoreState) bool {
+	return state == infomodels.RestoreStateComplete || state == infomodels.RestoreStateAborted
 }
 
 // pollRestore polls the restore jobID of ns until done accepts its status, and

@@ -48,11 +48,13 @@ type PlainClusterSuite struct {
 
 // SetupSuite starts the shared Aerospike node.
 func (s *PlainClusterSuite) SetupSuite() {
+	s.skipSuiteOfOtherShards()
 	s.startAerospike()
 }
 
 // SetupTest hands every test an empty namespace.
 func (s *PlainClusterSuite) SetupTest() {
+	s.skipOtherShards()
 	s.truncateNamespace()
 }
 

@@ -48,4 +48,5 @@
 //	minio.go       S3 (MinIO), reached by the node and the tests alike
 //	containers.go  container lifecycle shared by the above
 //	images.go      every image the suites use, pulled in parallel by TestMain
+//	shard.go       splitting the tests over processes run at once (BACKUP_GO_E2E_SHARD)
 package e2e

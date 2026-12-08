@@ -53,6 +53,11 @@ const multiNodeCount = 2
 // TestMain pulls every image up front, in parallel, before the suites run one
 // after another.
 func TestMain(m *testing.M) {
+	if err := useShardFromEnv(suites); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	if err := pullImages(context.Background()); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -61,14 +66,22 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// suites are the suites the runners below run, by runner name, so that the shards
+// can deal their tests before any runs.
+var suites = map[string]any{
+	"TestScanBackup":      new(ScanBackupSuite),
+	"TestServerBackup":    new(ServerBackupSuite),
+	"TestServerMultiNode": &MultiNodeServerSuite{ServerClusterSuite{nodeCount: multiNodeCount}},
+}
+
 func TestScanBackup(t *testing.T) {
-	suite.Run(t, new(ScanBackupSuite))
+	suite.Run(t, suites["TestScanBackup"].(*ScanBackupSuite))
 }
 
 func TestServerBackup(t *testing.T) {
-	suite.Run(t, new(ServerBackupSuite))
+	suite.Run(t, suites["TestServerBackup"].(*ServerBackupSuite))
 }
 
 func TestServerMultiNode(t *testing.T) {
-	suite.Run(t, &MultiNodeServerSuite{ServerClusterSuite{nodeCount: multiNodeCount}})
+	suite.Run(t, suites["TestServerMultiNode"].(*MultiNodeServerSuite))
 }

@@ -107,6 +107,8 @@ type ServerClusterSuite struct {
 // SetupSuite starts the node and MinIO, or skips the suite when the server build is
 // not available.
 func (s *ServerClusterSuite) SetupSuite() {
+	s.skipSuiteOfOtherShards()
+
 	featuresConf := s.serverBuildFile(envFeaturesConf, defaultFeaturesConf)
 	image, binds := s.serverNodeImage()
 
@@ -123,6 +125,7 @@ func (s *ServerClusterSuite) SetupSuite() {
 
 // SetupTest ends the jobs an earlier test left running and empties both namespaces.
 func (s *ServerClusterSuite) SetupTest() {
+	s.skipOtherShards()
 	s.endRunningJobs()
 
 	for _, ns := range []string{serverNamespace, otherNamespace} {

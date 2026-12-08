@@ -78,8 +78,8 @@ checks the backup files it writes. It needs Docker running but none of the servi
 make test-e2e
 ```
 
-It carries the same `integration` tag, so `make test-integration` and `make coverage` run it
-too. See [tests/e2e/README.md](tests/e2e/README.md) for its layout and how to add a test.
+`make test-e2e E2E_SHARDS=8` splits it over 8 processes run at once. It carries the same
+`integration` tag, so `make test-integration` and `make coverage` run it too. See [tests/e2e/README.md](tests/e2e/README.md) for its layout and how to add a test.
 
 ### Community Edition vs Enterprise Edition
 

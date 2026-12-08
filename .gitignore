@@ -27,3 +27,6 @@ CLAUDE.md
 
 # Go workspace file
 go.work
+
+# e2e shard binary and logs (make test-e2e E2E_SHARDS=n)
+/build/

@@ -10,6 +10,19 @@ running; `make integration-up` is **not** needed.
 make test-e2e
 ```
 
+To split the tests over processes run at once, each with its own containers, as ABS does:
+
+```bash
+make test-e2e E2E_SHARDS=8
+```
+
+Each process gets `BACKUP_GO_E2E_SHARD=<i>/<n>` and runs its share of the tests; its output
+is in `build/e2e/shard-<i>.log`. `shard.go` deals the tests: the slow ones, listed in
+`slowTests` longest first, go over the shards and back, and the rest are dealt in turn. A
+shard that owns no test of a suite skips the suite before it starts any container. At 8
+shards the whole package takes about 2 min 20 s on a laptop, against about 9 min serial.
+Add a new strict backup or other slow test to `slowTests`.
+
 To run one suite or one test, pass `-run` the runner, then the test:
 
 ```bash

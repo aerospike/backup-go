@@ -39,7 +39,7 @@ the local asd build.
 | ID | Finding |
 |----|---------|
 | C1 | `TestServerBackup` skips on every pull request: no workflow sets `BACKUP_GO_E2E_*`, so the feature key is not found (`serverbuild.go:146`). No SB guarantee is enforced. The skip is silent |
-| C2 | `make coverage` gives each package 10 minutes. *Run:* the server suite takes 379–428 s serial on the local asd (six strict backups, about 45 s each), under the limit but close, so it needs its own job or sharding once enabled |
+| C2 | `make coverage` gives each package 10 minutes. *Run:* the e2e package takes about 9 min serial on the local asd (server suite 455 s, two-node suite 57 s, scan suite 13 s), over the budget for a package once the server suite runs there. `make test-e2e E2E_SHARDS=8` takes 2 min 18 s; it needs its own CI job |
 | C3 | Two strict backups are avoidable: SB-2 can read SB-14's backup, and SB-20 can use SB-4's request |
 
 ## Delegated by ABS, with no real-node test here
@@ -75,7 +75,6 @@ modified-before window.
 - Possible flake, seen once: an exploratory two-node run read the combined backup status at
   `COMPLETE` with `ProgressPct` 97.5. Four later runs read 100 on every node and combined. SB-26
   does not check `ProgressPct`; SB-27 checks it on one node only.
-- No sharding of the package.
 - `go.mod` gains testcontainers-go, its aerospike module and `moby/moby/api` in the root module.
   Consumers do not compile them, but they enter the module graph and the Snyk scan.
 - The branch has no pull request: 32 files, 3807 lines. A split: `go.mod` and the scan suite; the

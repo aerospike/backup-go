@@ -61,3 +61,24 @@ func (s *PlainClusterSuite) SetupTest() {
 func (s *Suite) truncateNamespace() {
 	s.Require().NoError(s.client.Truncate(nil, namespace, "", nil))
 }
+
+// eventually calls check every interval until it returns true, and reports whether
+// it did so within timeout. It stops early, returning false, when the test ends.
+func (s *Suite) eventually(timeout, interval time.Duration, check func() bool) bool {
+	ctx := s.T().Context()
+	deadline := time.After(timeout)
+
+	for {
+		if check() {
+			return true
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline:
+			return false
+		case <-time.After(interval):
+		}
+	}
+}

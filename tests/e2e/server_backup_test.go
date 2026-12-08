@@ -1,0 +1,100 @@
+// Copyright 2024-2026 Aerospike, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build integration
+
+package e2e
+
+import (
+	"github.com/aerospike/backup-go/pkg/asinfo"
+	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
+	listermodels "github.com/aerospike/backup-go/pkg/server/lister/models"
+)
+
+// TestBackupComplete is SB-1: a fuzzy backup started with StartBackup runs to
+// COMPLETE. The job id passes IsJobID; the status reports the policy and the
+// consistency achieved, every record seeded backed up exactly once, bytes written, no
+// read failure, and no error or abort origin. It reports a start time at once and a
+// finish time, not before it, once the server has torn the job down: that comes
+// shortly after the COMPLETE state, so a caller must not expect both together. The
+// lister reads the backup's metadata.json as complete.
+func (s *ServerBackupSuite) TestBackupComplete() {
+	records := s.seedRecordsIn(serverNamespace, setName, 50)
+
+	jobID, status := s.backUp(s.backupRequest(infomodels.BackupPolicyFuzzy))
+
+	s.True(asinfo.IsJobID(jobID), "job id %q", jobID)
+	s.Equal(jobID, status.JobID)
+	s.Equal(serverNamespace, status.Namespace)
+	s.Equal(infomodels.BackupStateComplete, status.State)
+	s.Equal(infomodels.BackupPolicyFuzzy, status.Policy)
+	s.Equal(infomodels.ConsistencyFuzzy, status.AchievedConsistency)
+	s.Equal(uint64(len(records)), status.RecsBackedUp)
+	s.Positive(status.BytesBackedUp)
+	s.Zero(status.RecsReadFailed)
+	s.False(status.StartTime.IsZero())
+	s.Empty(status.ErrorReason)
+	s.Empty(status.AbortOrigin)
+
+	s.assertFinishedAfterStart(jobID)
+	s.assertMetadata(jobID, listermodels.AchievedConsistencyFuzzy)
+}
+
+// TestBackupCompleteStrict is SB-2: the same as SB-1 with the strict policy. The
+// incremental scan may read a record a second time, so the record count is a lower
+// bound, not exact.
+func (s *ServerBackupSuite) TestBackupCompleteStrict() {
+	records := s.seedRecordsIn(serverNamespace, setName, 50)
+
+	jobID, status := s.backUp(s.backupRequest(infomodels.BackupPolicyStrict))
+
+	s.True(asinfo.IsJobID(jobID), "job id %q", jobID)
+	s.Equal(infomodels.BackupStateComplete, status.State)
+	s.Equal(infomodels.BackupPolicyStrict, status.Policy)
+	s.Equal(infomodels.ConsistencyStrict, status.AchievedConsistency)
+	s.GreaterOrEqual(status.RecsBackedUp, uint64(len(records)))
+	s.Positive(status.BytesBackedUp)
+	s.Zero(status.RecsReadFailed)
+	s.Empty(status.ErrorReason)
+	s.Empty(status.AbortOrigin)
+
+	s.assertFinishedAfterStart(jobID)
+	s.assertMetadata(jobID, listermodels.AchievedConsistencyStrict)
+}
+
+// assertFinishedAfterStart waits for the ended backup jobID to report its finish time,
+// and checks that it is not before the start time and the state did not change.
+func (s *ServerBackupSuite) assertFinishedAfterStart(jobID string) {
+	s.T().Helper()
+
+	status := s.waitBackupFinishTime(jobID)
+	s.Equal(infomodels.BackupStateComplete, status.State)
+	s.False(status.FinishTime.Before(status.StartTime), "finished %s before it started %s",
+		status.FinishTime, status.StartTime)
+}
+
+// assertMetadata checks that the lister reads the backup jobID of serverNamespace as a
+// complete full backup that achieved consistency.
+func (s *ServerBackupSuite) assertMetadata(jobID string, consistency listermodels.AchievedConsistency) {
+	s.T().Helper()
+
+	metadata, err := s.lister().GetMetadata(s.T().Context(), jobID)
+	s.Require().NoError(err)
+
+	s.Equal(jobID, metadata.BackupID)
+	s.Equal(serverNamespace, metadata.Namespace)
+	s.Equal(listermodels.BackupStatusComplete, metadata.Status)
+	s.Equal(listermodels.BackupTypeFull, metadata.BackupType)
+	s.Equal(consistency, metadata.AchievedConsistency)
+}

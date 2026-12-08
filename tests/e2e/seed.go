@@ -48,10 +48,17 @@ func (r seededRecord) partitionID() int {
 func (s *Suite) seedRecords(set string, count int) []seededRecord {
 	s.T().Helper()
 
+	return s.seedRecordsIn(namespace, set, count)
+}
+
+// seedRecordsIn is seedRecords into namespace ns.
+func (s *Suite) seedRecordsIn(ns, set string, count int) []seededRecord {
+	s.T().Helper()
+
 	records := make([]seededRecord, count)
 
 	for i := range count {
-		key, err := as.NewKey(namespace, set, i)
+		key, err := as.NewKey(ns, set, i)
 		s.Require().NoError(err)
 
 		bins := as.BinMap{

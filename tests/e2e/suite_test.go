@@ -32,6 +32,14 @@ type ScanBackupSuite struct {
 	PlainClusterSuite
 }
 
+// ServerBackupSuite runs server-side backup and restore jobs (backup.ServerBackupInfo)
+// on a single node of a server build that has them, through a MinIO bucket. It pins
+// the guarantees SB-1 to SB-27 that aerospike-backup-service relies on; see README.md.
+// It is skipped when no such server build is available.
+type ServerBackupSuite struct {
+	ServerClusterSuite
+}
+
 // TestMain pulls every image up front, in parallel, before the suites run one
 // after another.
 func TestMain(m *testing.M) {
@@ -45,4 +53,8 @@ func TestMain(m *testing.M) {
 
 func TestScanBackup(t *testing.T) {
 	suite.Run(t, new(ScanBackupSuite))
+}
+
+func TestServerBackup(t *testing.T) {
+	suite.Run(t, new(ServerBackupSuite))
 }

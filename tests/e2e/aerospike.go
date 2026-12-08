@@ -25,8 +25,7 @@ import (
 	tcAerospike "github.com/testcontainers/testcontainers-go/modules/aerospike"
 )
 
-// startAerospike starts a stock EE node with no security, connects the shared
-// Aerospike client to it, and builds the backup client the tests run.
+// startAerospike starts a stock EE node with no security and connects to it.
 func (s *Suite) startAerospike() {
 	ctx := s.T().Context()
 
@@ -43,13 +42,26 @@ func (s *Suite) startAerospike() {
 
 	s.Require().NoError(err)
 
-	host, err := asContainer.Host(ctx)
+	s.connect(asContainer, nil)
+}
+
+// connect connects the shared Aerospike client to the node in c, through the host
+// port Docker mapped its service port to, and builds the backup client the tests
+// run on it. policy may be nil for the client's defaults.
+func (s *Suite) connect(c testcontainers.Container, policy *as.ClientPolicy) {
+	ctx := s.T().Context()
+
+	host, err := c.Host(ctx)
 	s.Require().NoError(err)
 
-	port, err := asContainer.MappedPort(ctx, "3000/tcp")
+	port, err := c.MappedPort(ctx, "3000/tcp")
 	s.Require().NoError(err)
 
-	client, asErr := as.NewClient(host, int(port.Num()))
+	if policy == nil {
+		policy = as.NewClientPolicy()
+	}
+
+	client, asErr := as.NewClientWithPolicy(policy, host, int(port.Num()))
 	s.Require().NoError(asErr)
 	s.T().Cleanup(client.Close)
 

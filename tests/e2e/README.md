@@ -77,7 +77,7 @@ security off into local storage, and reads the files back to check what they hol
 
 ## Server-side backup guarantees (planned, part 1)
 
-Status: **plan, reviewed by ABS, not implemented yet.** It lists what backup-go's e2e tests will pin about
+Status: reviewed by ABS. **Implemented: SB-1, SB-2.** The rest are planned. It lists what backup-go's e2e tests will pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in
@@ -129,6 +129,12 @@ Either way it also needs `BACKUP_GO_E2E_FEATURES_CONF`, an Enterprise feature ke
 without them. The node runs with `--preview backup-restore` and a config whose namespaces
 are on file devices, since fuzzy restore needs SSD storage. MinIO is reached by the node and
 the tests at the host's LAN address. This all mirrors ABS's `test/integration/serverbuild.go`.
+
+Run only this suite with:
+
+```bash
+go test -tags=integration -count=1 -v ./tests/e2e/ -run TestServerBackup
+```
 
 Timing on one node: a strict backup takes about 44 s (two 20 s clock-skew holds), a fuzzy one
 2–4 s. Tests use **fuzzy** unless strict is what they check. Strict tests are marked in the

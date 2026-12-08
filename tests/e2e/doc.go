@@ -37,7 +37,12 @@
 //	backup.go      runs a backup through the library into local storage
 //	files.go       reads a backup back from disk with the ASB decoder
 //	assert.go      assertions on what a backup holds
-//	aerospike.go   the plain Aerospike node shared by a suite
+//	aerospike.go   the plain Aerospike node shared by a suite, and connecting to a node
+//	serverbuild.go ServerClusterSuite: one node of a server build with server-side
+//	               backup, started from an image or a local asd; skipped without one
+//	serverjobs.go  starting, polling and finishing server backup and restore jobs,
+//	               and reading back what a restore wrote
+//	minio.go       S3 (MinIO), reached by the node and the tests alike
 //	containers.go  container lifecycle shared by the above
 //	images.go      every image the suites use, pulled in parallel by TestMain
 package e2e

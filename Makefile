@@ -57,7 +57,7 @@ test-integration:
 # Docker running but not `make integration-up` (see tests/e2e/README.md).
 .PHONY: test-e2e
 test-e2e:
-	$(GO) test -tags=$(INTEGRATION_TAG) -count=1 -v -timeout=10m ./tests/e2e/...
+	$(GO) test -tags=$(INTEGRATION_TAG) -count=1 -v -timeout=30m ./tests/e2e/...
 
 .PHONY: integration-up integration-down integration-status integration-restart
 integration-up:

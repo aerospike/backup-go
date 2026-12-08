@@ -25,7 +25,7 @@ and T6 was seen failing once against a staged broken condition.
 | ID | Finding | Evidence | Status |
 |----|---------|----------|--------|
 | S1 | A fuzzy restore of a strict chain counts each tombstone copy in `Deletes`: 20 for the 10 durable deletes of SB-32's incremental backup, which holds one copy per round that read it. The strict restore of the same chain counts 10. ABS reports `Deletes`, so a fuzzy chain restore over-reports deletes by up to the number of rounds | SB-15 (10), SB-32 (*run:* 20); SB-32 asserts 10 ≤ `Deletes` ≤ 20 | open |
-| S2 | A fuzzy server restore can report `COMPLETE` without recreating a secondary index the backup holds, while it does recreate the UDF. SB-9 "with" failed in 4 of 6 full 8-shard runs: 3 of 5 read the index once at `COMPLETE`, and 1 more polled `sindex-list` for 180 s and the index never came. The restore status showed nothing unusual (Total = Applied = 20, no error). Before the restore the test drops the index, waits until `sindex-list` no longer shows it, restores the backup without the index, and drops it once more (already gone). *Probe:* SB-9 alone passed 12 of 12, four at a time and then eight at a time, four of those eight waiting 10 s after the drop. So it was not reproduced outside the full run, and whether it needs a recent drop of the index or also hits an index the node never had is unknown. Not SERVER-2448, which is the index count missing from the status. The index check of SB-9 "with" is skipped with a pointer here; its records and UDF are still checked | SB-9, `TestBackupNoIndexesNoUDFs`; repeated runs below | open |
+| S2 | A fuzzy server restore can report `COMPLETE` without recreating a secondary index the backup holds, while it does recreate the UDF. SB-9 "with" failed in 4 of 6 full 8-shard runs: 3 of 5 read the index once at `COMPLETE`, and 1 more polled `sindex-list` for 180 s and the index never came. The restore status showed nothing unusual (Total = Applied = 20, no error). Before the restore the test drops the index, waits until `sindex-list` no longer shows it, restores the backup without the index, and drops it once more (already gone). *Probe:* SB-9 alone passed 12 of 12, four at a time and then eight at a time, four of those eight waiting 10 s after the drop. So it was not reproduced outside the full run, and whether it needs a recent drop of the index or also hits an index the node never had is unknown. Not SERVER-2448, which is the index count missing from the status. *Server build:* a local asd that reports `Aerospike Enterprise Edition build 8.1.1.0-167-g5ac1c62fb`: commit `5ac1c62fb09a9564ad6e298e1fb47d04e17963d8` of the `backup-restore2` branch, built for Linux aarch64 on 2026-12-03 (sha256 of the binary starts `210fb5d6921faafc`), run with `--preview backup-restore` in `aerospike-builder:latest`. The index check of SB-9 "with" is skipped with a pointer here; its records and UDF are still checked | SB-9, `TestBackupNoIndexesNoUDFs`; repeated runs below | open |
 
 ## Tests that pass without proving the guarantee
 
@@ -41,13 +41,14 @@ and T6 was seen failing once against a staged broken condition.
 
 The whole package, five times in a row at 8 shards (`make test-e2e E2E_SHARDS=8`), against the
 local asd build, 2026-12-08: on `61258fd` (135 to 137 s a run); on `bc42a73` after the step 4
-changes (134 to 138 s); and on `b878887` with SR-1 to SR-12 (131 to 141 s). SR-2's case "replace
-with the generation check" came after, and passed 5 of 5 on its own.
+changes (134 to 138 s); on `b878887` with SR-1 to SR-12 (131 to 141 s); and on `7f05137` after the second audit (137 to
+142 s). SR-2's case "replace with the generation check" came after `b878887`, and passed 5 of 5 on
+its own before it was in a full run on `7f05137`. Every run used the asd build named in S2.
 
-| Test | Failed on `61258fd` | Failed on `bc42a73` | Failed on `b878887` | Cause | Now |
-|------|--------|--------|--------|-------|-----|
-| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | skipped | index check skipped | the restore completed without the index (S2); the next full run polled 180 s and it never came | index check skipped, pointing at S2 |
-| every other test | 0 of 5 | 0 of 5 | 0 of 5 | | |
+| Test | Failed on `61258fd` | Failed on `bc42a73` | Failed on `b878887` | Failed on `7f05137` | Cause | Now |
+|------|--------|--------|--------|--------|-------|-----|
+| `TestServerBackup/TestBackupNoIndexesNoUDFs/with` (SB-9) | 3 of 5 | skipped | index check skipped | index check skipped | the restore completed without the index (S2); the next full run polled 180 s and it never came | index check skipped, pointing at S2 |
+| every other test | 0 of 5 | 0 of 5 | 0 of 5 | 0 of 5 | | |
 
 CI repeats the runs with the `runs` input of the `E2E tests` workflow (`workflow_dispatch`).
 

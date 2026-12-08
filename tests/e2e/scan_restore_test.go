@@ -381,7 +381,7 @@ func (s *ScanBackupSuite) TestRestoreNamespaceMapping() {
 		s.T().Skip("FINDINGS L6: the library maps records only; the index is restored into the source namespace")
 
 		s.True(s.eventually(backupTimeout, 100*time.Millisecond, func() bool {
-			return s.hasIndexIn(mappedNamespace)
+			return strings.Contains(s.nodeInfo("sindex-list:ns="+mappedNamespace), "indexname="+indexName+":")
 		}), "no index %s in %s: %s", indexName, mappedNamespace, s.nodeInfo("sindex-list"))
 	})
 }
@@ -607,7 +607,7 @@ func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 
 		s.assertHolds(namespace, setName, nil)
 		s.True(s.eventually(backupTimeout, 100*time.Millisecond, func() bool {
-			return s.hasIndexIn(namespace)
+			return s.hasIndex()
 		}), "index %s not restored", indexName)
 		s.True(s.hasUDFFile(), "UDF %s not restored", udfName)
 	})
@@ -624,7 +624,7 @@ func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 		s.assertHolds(namespace, setName, records)
 		s.Zero(stats.GetSIndexes())
 		s.Zero(stats.GetUDFs())
-		s.False(s.hasIndexIn(namespace), "index %s restored", indexName)
+		s.False(s.hasIndex(), "index %s restored", indexName)
 		s.False(s.hasUDFFile(), "UDF %s restored", udfName)
 	})
 
@@ -639,7 +639,7 @@ func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 		s.assertHolds(namespace, setName, records)
 		s.Zero(stats.GetSIndexes())
 		s.EqualValues(1, stats.GetUDFs())
-		s.False(s.hasIndexIn(namespace), "index %s restored", indexName)
+		s.False(s.hasIndex(), "index %s restored", indexName)
 		s.True(s.hasUDFFile(), "UDF %s not restored", udfName)
 	})
 
@@ -655,7 +655,7 @@ func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 		s.EqualValues(1, stats.GetSIndexes())
 		s.Zero(stats.GetUDFs())
 		s.True(s.eventually(backupTimeout, 100*time.Millisecond, func() bool {
-			return s.hasIndexIn(namespace)
+			return s.hasIndex()
 		}), "index %s not restored", indexName)
 		s.False(s.hasUDFFile(), "UDF %s restored", udfName)
 	})
@@ -715,13 +715,13 @@ func (s *ScanBackupSuite) dropIndexAndUDF() {
 	}
 
 	s.Require().True(s.eventually(backupTimeout, 100*time.Millisecond, func() bool {
-		return !s.hasIndexIn(namespace) && !s.hasUDFFile()
+		return !s.hasIndex() && !s.hasUDFFile()
 	}), "index and UDF still present")
 }
 
-// hasIndexIn reports whether ns has the index seedIndex creates.
-func (s *Suite) hasIndexIn(ns string) bool { //nolint:unparam // SR-6 passes mappedNamespace after its Skip (FINDINGS L6).
-	return strings.Contains(s.nodeInfo("sindex-list:ns="+ns), "indexname="+indexName+":")
+// hasIndex reports whether namespace has the index seedIndex creates.
+func (s *Suite) hasIndex() bool {
+	return strings.Contains(s.nodeInfo("sindex-list:ns="+namespace), "indexname="+indexName+":")
 }
 
 // hasUDFFile reports whether the UDF seedUDF registers is registered.

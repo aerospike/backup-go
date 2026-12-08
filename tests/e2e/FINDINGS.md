@@ -16,6 +16,7 @@ the local asd build.
 | L2 | The `RestoreStateFailed` doc says the failed node keeps `FAILED`. The server reports `ABORTED` once the cluster-wide abort arrives | `pkg/asinfo/models/restore_state.go:26-29` | open |
 | L3 | A start the server refuses is retried 4 times, about 7 s, under the default retry policy | SB-22, `TestStartRefusals` | open |
 | L4 | `parseInfoFields` drops parse errors and missing keys, so a status field the server stops sending reads as zero | `pkg/asinfo/models/job_status.go:153-159` | open |
+| L5 | The `BackupPolicyBestEffort` doc says best-effort falls back to fuzzy after a failure. It does not say that a filter expression reading the clock (TTL, time since update) always commits it fuzzy from the base scan, which SB-28 shows | `pkg/asinfo/models/requests.go:24-27`, SB-28 | open |
 
 ## Tests that pass without proving the guarantee
 

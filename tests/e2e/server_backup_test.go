@@ -17,6 +17,7 @@
 package e2e
 
 import (
+	as "github.com/aerospike/aerospike-client-go/v8"
 	"github.com/aerospike/backup-go/pkg/asinfo"
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
 	listermodels "github.com/aerospike/backup-go/pkg/server/lister/models"
@@ -137,4 +138,37 @@ func (s *ServerBackupSuite) TestRequestOmitsUnsetFields() {
 	s.Equal(infomodels.BackupPolicyStrict, status.Policy)
 	s.Equal(infomodels.ConsistencyStrict, status.AchievedConsistency)
 	s.GreaterOrEqual(status.RecsBackedUp, uint64(len(records)))
+}
+
+// TestBackupBestEffortFallback is SB-28: a best-effort backup whose filter expression
+// reads the clock (a record's TTL or time since update) commits from its base scan as
+// fuzzy, since no strict cut holds such a filter, and says why in FallbackReason, in
+// its status and in its metadata. ABS reports the consistency a backup achieved and
+// the reason it fell back. A modified-time bound is not a clock filter: with one, a
+// best-effort backup runs as strict.
+func (s *ServerBackupSuite) TestBackupBestEffortFallback() {
+	s.seedRecordsIn(serverNamespace, setName, 10)
+
+	// Every record matches: the expression only has to read the clock.
+	filter, expErr := as.ExpGreaterEq(as.ExpSinceUpdate(), as.ExpIntVal(0)).Base64()
+	s.Require().NoError(expErr)
+
+	request := s.backupRequest(infomodels.BackupPolicyBestEffort)
+	request.FilterExp = filter
+
+	jobID, status := s.backUp(request)
+
+	s.Equal(infomodels.BackupPolicyBestEffort, status.Policy)
+	s.Equal(infomodels.ConsistencyFuzzy, status.AchievedConsistency)
+	s.NotEmpty(status.FallbackReason)
+	s.EqualValues(10, status.RecsBackedUp)
+
+	meta, err := s.lister().GetMetadata(s.T().Context(), jobID)
+	s.Require().NoError(err)
+
+	s.Equal(listermodels.BackupPolicyBestEffort, meta.BackupPolicy)
+	s.Equal(listermodels.AchievedConsistencyFuzzy, meta.AchievedConsistency)
+	s.Equal(status.FallbackReason, meta.FallbackReason)
+	s.Zero(meta.CheckpointMs, "a fuzzy backup has no checkpoint")
+	s.Positive(meta.BaseScanEndMs)
 }

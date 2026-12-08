@@ -18,11 +18,15 @@ package e2e
 
 import (
 	"math"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
+	"github.com/aerospike/aerospike-client-go/v8/types"
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
+	listermodels "github.com/aerospike/backup-go/pkg/server/lister/models"
 )
 
 // restoreRecords is the number of records the restore tests seed.
@@ -80,6 +84,14 @@ func sawClearRequired(seen []*infomodels.ResponseRestoreState) bool {
 // one taken after some records were durably deleted and others updated applies the
 // deletes of the second backup: the namespace holds the records as they were at the
 // second backup, and Deletes counts the deletes.
+//
+// SB-32: a fuzzy restore of the same chain into the emptied namespace applies the
+// deletes and updates of the second backup too. ABS restores a full backup and the
+// strict backups after it as one job of either policy. Unlike SB-16, where a fuzzy
+// restore of one backup applies no deletes, a chain carries the deletes it recorded.
+//
+// It also reads the two backups through the lister, as ABS builds its chains from
+// them: SB-29 checks GetStatistics, and SB-30 the metadata fields of a chain.
 func (s *ServerBackupSuite) TestRestoreStrictChain() {
 	const changed = 10
 
@@ -113,6 +125,35 @@ func (s *ServerBackupSuite) TestRestoreStrictChain() {
 	s.EqualValues(changed, status.Deletes)
 	s.EqualValues(restoreRecords, status.Applied, "the live records and the deletes")
 	s.Zero(status.Failed)
+
+	s.Run("SB-32 fuzzy restore of the chain", func() {
+		s.emptyNamespace(serverNamespace)
+
+		fuzzy, _ := s.restore(s.restoreRequest(infomodels.RestorePolicyFuzzy, fullID, incrID))
+
+		s.assertNamespaceHolds(setName, want)
+		s.Equal(infomodels.RestoreKindFuzzy, fuzzy.Kind)
+		s.EqualValues(2, fuzzy.BackupEntries)
+		// The incremental backup holds each tombstone once per round that read it, and a
+		// fuzzy restore applies every copy.
+		s.GreaterOrEqual(fuzzy.Deletes, uint64(changed))
+		s.LessOrEqual(fuzzy.Deletes, uint64(2*changed))
+		s.Zero(fuzzy.Failed)
+	})
+
+	s.Run("SB-29 statistics", func() {
+		s.assertStrictStatistics(fullID, full)
+		s.assertStrictStatistics(incrID, incr)
+	})
+
+	s.Run("SB-30 chain metadata", func() {
+		fullMeta := s.assertStrictMetadata(fullID, full, listermodels.BackupTypeFull)
+		s.Zero(fullMeta.ModifiedAfterUnixS)
+
+		incrMeta := s.assertStrictMetadata(incrID, incr, listermodels.BackupTypeIncremental)
+		s.Equal(full.StartTime.Unix()+1, incrMeta.ModifiedAfterUnixS)
+		s.Greater(incrMeta.CheckpointMs, fullMeta.CheckpointMs)
+	})
 }
 
 // TestRestoreFuzzyIntoLive is SB-16: a fuzzy restore into a live namespace writes back
@@ -294,4 +335,95 @@ func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 		return s.client.Put(nil, key, as.BinMap{binID: int64(progressRecords)}) == nil
 	})
 	s.True(writable, "the namespace takes no writes after OpenRestore")
+
+	s.Run("SB-31 open after a failed restore", func() {
+		s.corruptSegments(backupID)
+
+		failedID, err := info.StartRestore(ctx, s.restoreRequest(infomodels.RestorePolicyStrict, backupID))
+		s.Require().NoError(err)
+
+		ended := s.pollRestore(serverNamespace, failedID, func(status *infomodels.ResponseRestoreState) bool {
+			if status.Clear == infomodels.ClearStateRequired {
+				s.Require().NoError(info.ClearRestoreStorage(ctx, serverNamespace, failedID))
+
+				return false
+			}
+
+			return status.State == infomodels.RestoreStateComplete || status.State == infomodels.RestoreStateAborted
+		})
+		s.Require().Equal(infomodels.RestoreStateAborted, ended.State, "the restore of a corrupt backup")
+		s.Equal(infomodels.AbortOriginServer, ended.AbortOrigin)
+		s.NotEmpty(ended.ErrorReason)
+		s.NotEqual(infomodels.NamespaceStateNone, ended.NsState, "a failed cold restore keeps the namespace gated")
+
+		s.Require().NoError(info.OpenRestore(ctx, serverNamespace))
+
+		opened := s.eventually(serverJobTimeout, pollInterval, func() bool {
+			return s.client.Put(nil, key, as.BinMap{binID: int64(progressRecords)}) == nil
+		})
+		s.True(opened, "the namespace takes no writes after OpenRestore")
+	})
+}
+
+// corruptSegments overwrites every data segment of the backup jobID with bytes that
+// are not a segment.
+func (s *ServerClusterSuite) corruptSegments(jobID string) {
+	s.T().Helper()
+
+	corrupted := 0
+
+	for _, key := range s.objectKeys(path.Join(s.storagePath(), jobID) + "/") {
+		if strings.HasSuffix(key, ".seg") {
+			s.putObject(key, []byte("not a segment"))
+			corrupted++
+		}
+	}
+
+	s.Require().Positive(corrupted, "the backup %s has no segment", jobID)
+}
+
+// assertStrictStatistics is SB-29: GetStatistics of the strict backup jobID counts what
+// the job's final status reports. ABS shows these counts for every backup.
+func (s *ServerBackupSuite) assertStrictStatistics(jobID string, status *infomodels.ResponseBackupState) {
+	s.T().Helper()
+
+	stats, err := s.lister().GetStatistics(s.T().Context(), jobID)
+	s.Require().NoError(err)
+
+	s.Equal(status.RecsBase, stats.RecordCount, jobID)
+	s.Equal(status.RecsQueryIncr, stats.IncrRecordCount, jobID)
+	s.Equal(status.RecsChangeIncr, stats.ChangeRecordCount, jobID)
+	s.Positive(stats.IncrRecordCount, "%s: a strict backup's incremental round", jobID)
+	s.Positive(stats.ByteCount, jobID)
+	s.Positive(stats.FileCount, jobID)
+}
+
+// assertStrictMetadata is SB-30: the metadata of the complete strict backup jobID says
+// its type, the consistency it achieved, and a checkpoint, in Citrusleaf epoch
+// milliseconds, within the job's run. ABS takes the checkpoint as the time the backup
+// is consistent to. It returns the metadata.
+func (s *ServerBackupSuite) assertStrictMetadata(jobID string, status *infomodels.ResponseBackupState,
+	backupType listermodels.BackupType,
+) listermodels.Metadata {
+	s.T().Helper()
+
+	meta, err := s.lister().GetMetadata(s.T().Context(), jobID)
+	s.Require().NoError(err)
+
+	s.Equal(backupType, meta.BackupType, jobID)
+	s.Equal(listermodels.BackupStatusComplete, meta.Status, jobID)
+	s.Equal(listermodels.AchievedConsistencyStrict, meta.AchievedConsistency, jobID)
+	s.Zero(meta.BaseScanEndMs, "%s: a strict backup has no base scan end", jobID)
+
+	checkpoint := citrusleafTime(meta.CheckpointMs)
+	s.False(checkpoint.Before(status.StartTime), "%s: checkpoint %s before the start %s",
+		jobID, checkpoint, status.StartTime)
+	s.False(checkpoint.After(time.Now()), "%s: checkpoint %s in the future", jobID, checkpoint)
+
+	return meta
+}
+
+// citrusleafTime converts ms, in milliseconds since the Citrusleaf epoch, to a time.
+func citrusleafTime(ms int64) time.Time {
+	return time.UnixMilli(ms + types.CITRUSLEAF_EPOCH*1000).UTC()
 }

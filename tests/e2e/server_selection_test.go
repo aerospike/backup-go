@@ -168,7 +168,6 @@ func (s *ServerBackupSuite) TestBackupNoIndexesNoUDFs() {
 	})
 
 	s.Run("with", func() {
-		s.T().Skip("FINDINGS S2: in 4 of 6 full 8-shard runs the restore completed without recreating the index")
 		s.removeIndexAndUDF()
 		s.emptyNamespace(serverNamespace)
 
@@ -177,8 +176,12 @@ func (s *ServerBackupSuite) TestBackupNoIndexesNoUDFs() {
 		s.assertNamespaceHolds(setName, records)
 		s.True(s.hasUDF(), "UDF %s not restored", udfName)
 
-		// Polled, so that an index the node creates after COMPLETE still passes.
-		s.True(s.eventually(serverJobTimeout, pollInterval, s.hasIndex), "index %s not restored", indexName)
+		s.Run("index", func() {
+			s.T().Skip("FINDINGS S2: in 4 of 6 full 8-shard runs the restore completed without recreating the index")
+
+			// Polled, so that an index the node creates after COMPLETE still passes.
+			s.True(s.eventually(serverJobTimeout, pollInterval, s.hasIndex), "index %s not restored", indexName)
+		})
 	})
 }
 

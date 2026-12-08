@@ -31,10 +31,14 @@ func (s *ServerClusterSuite) serverInfo() backup.ServerBackupInfo {
 	return s.backupClient.InfoClient()
 }
 
-// storagePath is the folder of the running test in the bucket: the tests share the
-// bucket, and each sees only the backups it made.
+// storagePath is the folder of the running test method in the bucket: the tests
+// share the bucket, and each sees only the backups it made. Subtests of one method
+// share its folder, so a backup taken in one is restored in another.
 func (s *ServerClusterSuite) storagePath() string {
-	return strings.ReplaceAll(s.T().Name(), "/", "-")
+	runner, method, _ := strings.Cut(s.T().Name(), "/")
+	method, _, _ = strings.Cut(method, "/")
+
+	return runner + "-" + method
 }
 
 // requestCommon returns the fields every request shares: namespace ns, stored in the
@@ -110,7 +114,8 @@ func (s *ServerClusterSuite) pollBackup(jobID string, timeout time.Duration,
 
 		return done(status)
 	})
-	s.Require().Truef(ok, "backup %s: last state %s after %s", jobID, status.State, timeout)
+	s.Require().Truef(ok, "backup %s: last state %s after %s; the node reports: %s",
+		jobID, status.State, timeout, s.info("backup-status:job-id="+jobID))
 
 	return status
 }

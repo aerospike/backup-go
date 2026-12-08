@@ -77,7 +77,7 @@ security off into local storage, and reads the files back to check what they hol
 
 ## Server-side backup guarantees (planned, part 1)
 
-Status: reviewed by ABS. **Implemented: SB-1 to SB-4, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
+Status: reviewed by ABS. **Implemented: SB-1 to SB-10, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in

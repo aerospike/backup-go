@@ -24,6 +24,8 @@ import (
 
 // restoreRequest returns a request to restore the backups backupIDs, oldest first,
 // into serverNamespace with policy, and nothing else set.
+//
+//nolint:unparam // the strict restore tests, SB-14 on, are not written yet
 func (s *ServerClusterSuite) restoreRequest(policy infomodels.RestorePolicy, backupIDs ...string,
 ) *infomodels.RequestRestore {
 	return &infomodels.RequestRestore{
@@ -37,6 +39,8 @@ func (s *ServerClusterSuite) restoreRequest(policy infomodels.RestorePolicy, bac
 // it polls the job, clears the namespace's storage when the job asks for it, and
 // waits until the job is complete and the namespace is open. It requires the job to
 // complete, and returns every status it read, in order.
+//
+//nolint:unparam // the restore tests that read the job id, SB-14 on, are not written yet
 func (s *ServerClusterSuite) restore(request *infomodels.RequestRestore,
 ) (jobID string, final *infomodels.ResponseRestoreState, seen []*infomodels.ResponseRestoreState) {
 	s.T().Helper()
@@ -80,8 +84,8 @@ func (s *ServerClusterSuite) pollRestore(ns, jobID string, done func(*infomodels
 
 		return done(status)
 	})
-	s.Require().Truef(ok, "restore %s: last state %s, namespace %s after %s",
-		jobID, status.State, status.NsState, serverJobTimeout)
+	s.Require().Truef(ok, "restore %s: last state %s, namespace %s after %s; the node reports: %s",
+		jobID, status.State, status.NsState, serverJobTimeout, s.info("restore-status:job-id="+jobID))
 
 	return status
 }

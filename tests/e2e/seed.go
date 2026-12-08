@@ -20,8 +20,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
+	"github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/tests"
 )
 
@@ -78,16 +80,25 @@ func (s *Suite) seedRecordsIn(ns, set string, count int) []seededRecord {
 // seedIndex creates a numeric secondary index on binID in setName and drops it
 // when the test ends: truncating the namespace leaves indexes in place.
 func (s *Suite) seedIndex() {
+	s.T().Helper()
+
+	s.seedIndexIn(namespace)
+}
+
+// seedIndexIn is seedIndex in namespace ns.
+func (s *Suite) seedIndexIn(ns string) {
 	// Captured now: by the time the cleanup runs, testify has moved s.T() on.
 	t := s.T()
 	t.Helper()
 
-	task, err := s.client.CreateIndex(nil, namespace, setName, indexName, binID, as.NUMERIC)
+	task, err := s.client.CreateIndex(nil, ns, setName, indexName, binID, as.NUMERIC)
 	s.Require().NoError(err)
 	s.Require().NoError(<-task.OnComplete())
 
+	// A test may have dropped the index itself: a missing index is not an error.
 	t.Cleanup(func() {
-		if err := s.client.DropIndex(nil, namespace, setName, indexName); err != nil {
+		err := s.client.DropIndex(nil, ns, setName, indexName)
+		if err != nil && !err.Matches(types.INDEX_NOTFOUND) {
 			t.Errorf("drop index %s: %v", indexName, err)
 		}
 	})
@@ -104,7 +115,18 @@ func (s *Suite) seedUDF() {
 	s.Require().NoError(err)
 	s.Require().NoError(<-task.OnComplete())
 
+	// A test may have removed the UDF itself: then there is nothing to remove.
 	t.Cleanup(func() {
+		udfs, err := s.client.ListUDF(nil)
+		if err != nil {
+			t.Errorf("list UDFs: %v", err)
+			return
+		}
+
+		if !slices.ContainsFunc(udfs, func(udf *as.UDF) bool { return udf.Filename == udfName }) {
+			return
+		}
+
 		removeTask, err := s.client.RemoveUDF(nil, udfName)
 		if err != nil {
 			t.Errorf("remove UDF %s: %v", udfName, err)

@@ -17,6 +17,7 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/hex"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
@@ -86,4 +87,16 @@ func (s *ServerClusterSuite) objectKeys(prefix string) []string {
 	}
 
 	return keys
+}
+
+// putObject writes body to key in s3Bucket.
+func (s *ServerClusterSuite) putObject(key string, body []byte) {
+	ctx := s.T().Context()
+
+	_, err := s.s3.PutObject(ctx, &awsS3.PutObjectInput{
+		Bucket: aws.String(s3Bucket),
+		Key:    aws.String(key),
+		Body:   bytes.NewReader(body),
+	})
+	s.Require().NoError(err)
 }

@@ -77,7 +77,7 @@ security off into local storage, and reads the files back to check what they hol
 
 ## Server-side backup guarantees (planned, part 1)
 
-Status: reviewed by ABS. **Implemented: SB-1 to SB-10, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
+Status: reviewed by ABS. **Implemented: SB-1 to SB-13, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in
@@ -156,9 +156,9 @@ P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywher
 | SB-8 | `ModifiedAfter` and `ModifiedBefore` back up only the records last updated in that window. | `ModifiedAfter`, `ModifiedBefore` | fuzzy | P1 | `TestBackupModifiedWindow` |
 | SB-9 | `NoIndexes` and `NoUDFs` leave the secondary indexes and UDFs out of the backup. Without them, both are backed up and restored. | `NoIndexes`, `NoUDFs` | fuzzy | P1 | `TestBackupNoIndexesNoUDFs` |
 | SB-10 | `NoConfig` false uploads each node's config file with the backup; true does not. | `NoConfig` | fuzzy | P2 | `TestBackupNoConfig` |
-| SB-11 | A failure on the server side ends the job in a terminal state with `AbortOrigin` = server and a non-empty `ErrorReason`, passed through verbatim. The trigger is a bucket that does not exist. | `GetBackupStatus`; `State`, `AbortOrigin`, `ErrorReason` | fuzzy | P1 | `TestBackupServerFailure` |
+| SB-11 | A failure on the server side ends the job as `FAILED` with a non-empty `ErrorReason`, passed through verbatim. `AbortOrigin` stays empty: the node reports it only for aborts. The trigger is a bucket that does not exist. | `GetBackupStatus`; `State`, `AbortOrigin`, `ErrorReason` | fuzzy | P1 | `TestBackupServerFailure` |
 | SB-12 | `AbortBackup` on a running job ends it as `ABORTED` with `AbortOrigin` = operator and `FinishTime` set. The job is slowed with `BackupRPS` so it is still running. | `AbortBackup`, `GetBackupStatus` | fuzzy | P1 | `TestAbortBackup` |
-| SB-13 | The lister lists complete and aborted backups from their `metadata.json`. It skips a job folder without `metadata.json`, and `GetMetadata` on it returns `ErrMetadataNotFound`. `IsJobID` accepts the server's job IDs and rejects other folder names. | `NewLister`, `FetchAllMetadata`, `GetMetadata`, `IsJobID`; `Metadata`, `Statistics`, `BackupStatus*`, `AchievedConsistency*` | fuzzy | P1 | `TestListBackups` |
+| SB-13 | The lister lists complete and aborted backups from their `metadata.json`. It skips a job folder without `metadata.json`, and `GetMetadata` on it returns `ErrMetadataNotFound`. `GetStatistics` counts the records, segments, indexes and UDFs of the complete backup. `IsJobID` accepts the server's job IDs and rejects other folder names. | `NewLister`, `FetchAllMetadata`, `GetMetadata`, `GetStatistics`, `IsJobID`; `Metadata`, `Statistics`, `BackupStatus*`, `AchievedConsistency*` | fuzzy | P1 | `TestListBackups` |
 | SB-14 | A strict restore of one backup clears the namespace and leaves exactly the backup's data: a record written after the backup is gone. `GetRestoreStatus` ends in `COMPLETE`. Its counters are exact: `Total`, `Applied` and `Filtered` match the records seeded, and `FilteredNotOurs` is 0 on one node. ABS derives read, inserted and skipped from them. | `StartRestore`, `GetRestoreStatus`; `BackupIDs`, `Policy`; `Total`, `Applied`, `Filtered`, `FilteredNotOurs` | strict | P1 | `TestRestoreStrict` |
 | SB-15 | A strict restore of `BackupIDs=full,incr` applies deletes only from the second backup on. | `BackupIDs` (oldest first) | strict | P1 | `TestRestoreStrictChain` |
 | SB-16 | A fuzzy restore into a live namespace applies no deletes. It skips a record whose live generation is higher. The counters are exact: `GenerationSkipped` equals the number of such fresher records, `Filtered` includes them, and `Applied` counts the rest. | `StartRestore`, `GetRestoreStatus`; `Policy`; `GenerationSkipped`, `Filtered`, `Applied`, `Total` | fuzzy | P1 | `TestRestoreFuzzyIntoLive` |
@@ -188,7 +188,8 @@ fails here first:
 - **SB-25:** aborting an ended or unknown job returns an error that wraps `errclass.ErrNotFound`, not nil.
 - **SB-23:** P2 is accepted, though a refused strict restore takes about 113 s.
 - **SB-11:** only a non-empty `ErrorReason` passed through verbatim is pinned. ABS asserts the
-  server's wording itself.
+  server's wording itself. The plan first said `AbortOrigin` = server; the node reports
+  `FAILED` with no `abort_origin`, so the test pins that.
 - **Environment variables:** `BACKUP_GO_E2E_*` only. ABS's `ABS_IT_*` names are not read. Both
   default to the same local paths.
 - **CI:** without a server-backup image, backup-go's CI skips this suite. Running it on pull

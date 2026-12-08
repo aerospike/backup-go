@@ -77,7 +77,7 @@ security off into local storage, and reads the files back to check what they hol
 
 ## Server-side backup guarantees (planned, part 1)
 
-Status: reviewed by ABS. **Implemented: SB-1, SB-2.** The rest are planned. It lists what backup-go's e2e tests will pin about
+Status: reviewed by ABS. **Implemented: SB-1 to SB-4, SB-27.** The rest are planned. It lists what backup-go's e2e tests will pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee will have one `Test*` method on `ServerBackupSuite`, named in
@@ -149,7 +149,7 @@ P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywher
 | SB-1 | A started backup runs to COMPLETE. `StartBackup` returns a job ID that `IsJobID` accepts. Polling `GetBackupStatus` ends in `COMPLETE` with `Policy` and `AchievedConsistency` = fuzzy, `RecsBackedUp` equal to the records seeded, `BytesBackedUp` > 0, `RecsReadFailed` = 0, `StartTime` ≤ `FinishTime`, and no `ErrorReason` or `AbortOrigin`. The lister's `GetMetadata` returns the job with `BackupStatusComplete`. | `StartBackup`, `GetBackupStatus`, `IsJobID`, `GetMetadata`; `Namespace`, `Storage`, `Path`, `Bucket`, `Region`, `Profile`, `Endpoint`, `Policy` | fuzzy | P1 | `TestBackupComplete` |
 | SB-2 | The same with the strict policy: `COMPLETE`, `AchievedConsistency` = strict, `RecsBackedUp` ≥ the records seeded. The incremental scan may count a record twice, so the count is not exact. | as SB-1 | strict | P1 | `TestBackupCompleteStrict` |
 | SB-3 | Every non-zero backup setting is echoed in the job status. | `BackupRPS`, `BackupWorkerThreads`, `BackupUploadThreads` → the same `ResponseBackupState` fields | fuzzy | P1 | `TestBackupSettingsEcho` |
-| SB-4 | A zero number, empty string or nil pointer in a request is left out of the command, so the server applies its default. Pinned on the built command for every field of `RequestCommon`, `RequestBackup` and `RequestRestore`. End to end, a request with every optional field unset completes. | all optional request fields | fuzzy | P1 | `TestRequestOmitsUnsetFields` (+ unit test in `pkg/asinfo`) |
+| SB-4 | A zero number, empty string or nil pointer in a request is left out of the command, so the server applies its default. Pinned on the built command for every field of `RequestCommon`, `RequestBackup` and `RequestRestore`. End to end, a request with every optional field unset completes. | all optional request fields | default (strict) | P1 | `TestRequestOmitsUnsetFields` (+ `TestInfoCommands_UnsetFieldsOmitted` in `pkg/asinfo`) |
 | SB-5 | `SetList` backs up only the listed sets: a fuzzy restore of the backup into the emptied namespace brings back exactly their records. | `SetList` | fuzzy | P1 | `TestBackupSetList` |
 | SB-6 | `BinList` backs up only the listed bins of each record. | `BinList` | fuzzy | P1 | `TestBackupBinList` |
 | SB-7 | `FilterExp` backs up only the records the expression matches. | `FilterExp` | fuzzy | P1 | `TestBackupFilterExpression` |

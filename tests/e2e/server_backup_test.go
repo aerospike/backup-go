@@ -98,3 +98,43 @@ func (s *ServerBackupSuite) assertMetadata(jobID string, consistency listermodel
 	s.Equal(listermodels.BackupTypeFull, metadata.BackupType)
 	s.Equal(consistency, metadata.AchievedConsistency)
 }
+
+// TestBackupSettingsEcho is SB-3: every non-zero backup setting a request carries is
+// echoed in the job's status, where ABS reads it back to prove the setting reached
+// the server. The values differ from the server defaults. BackupS3ThroughputTargetGbps
+// is not covered: the status has no field for it.
+func (s *ServerBackupSuite) TestBackupSettingsEcho() {
+	const (
+		rps           = 2000
+		workerThreads = 4
+		uploadThreads = 2
+	)
+
+	s.seedRecordsIn(serverNamespace, setName, 20)
+
+	request := s.backupRequest(infomodels.BackupPolicyFuzzy)
+	request.BackupRPS = rps
+	request.BackupWorkerThreads = workerThreads
+	request.BackupUploadThreads = uploadThreads
+
+	_, status := s.backUp(request)
+
+	s.Equal(uint32(rps), status.BackupRPS)
+	s.Equal(uint32(workerThreads), status.BackupWorkerThreads)
+	s.Equal(uint32(uploadThreads), status.BackupUploadThreads)
+	s.Equal(infomodels.BackupPolicyFuzzy, status.Policy)
+}
+
+// TestRequestOmitsUnsetFields is SB-4 end to end: a backup request with every optional
+// field unset, the policy included, is accepted and completes with the server's
+// default policy, strict. That the command leaves each unset field out is pinned by
+// TestInfoCommands_UnsetFieldsOmitted in pkg/asinfo.
+func (s *ServerBackupSuite) TestRequestOmitsUnsetFields() {
+	records := s.seedRecordsIn(serverNamespace, setName, 20)
+
+	_, status := s.backUp(&infomodels.RequestBackup{RequestCommon: s.requestCommon(serverNamespace)})
+
+	s.Equal(infomodels.BackupPolicyStrict, status.Policy)
+	s.Equal(infomodels.ConsistencyStrict, status.AchievedConsistency)
+	s.GreaterOrEqual(status.RecsBackedUp, uint64(len(records)))
+}

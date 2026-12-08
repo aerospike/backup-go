@@ -67,6 +67,11 @@ func (s *MultiNodeServerSuite) TestMultiNodeStatus() {
 	s.EqualValues(partitionCount, backup.PartitionsOwned)
 	s.Equal(sumOf(rows, "partitions_owned"), uint64(backup.PartitionsOwned))
 
+	// SB-29 with change records: the updates made while the change stream ran.
+	stats := s.assertStrictStatistics(backupID, backup)
+	s.EqualValues(multiNodeRecords, stats.RecordCount, "the records seeded")
+	s.Positive(stats.ChangeRecordCount, "the updates while the change stream ran")
+
 	restore, _ := s.restore(s.restoreRequest(infomodels.RestorePolicyStrict, backupID))
 
 	s.assertNamespaceHolds(setName, want)

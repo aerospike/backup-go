@@ -156,6 +156,20 @@ func (s *ServerBackupSuite) TestBackupNoIndexesNoUDFs() {
 
 	withID, _ := s.backUp(s.backupRequest(infomodels.BackupPolicyFuzzy))
 
+	s.Run("backups", func() {
+		lister := s.lister()
+
+		without, err := lister.GetStatistics(s.T().Context(), withoutID)
+		s.Require().NoError(err)
+		s.Zero(without.IndexCount, "indexes in the backup with NoIndexes")
+		s.Zero(without.UDFCount, "UDFs in the backup with NoUDFs")
+
+		with, err := lister.GetStatistics(s.T().Context(), withID)
+		s.Require().NoError(err)
+		s.EqualValues(1, with.IndexCount, "indexes in the backup without NoIndexes")
+		s.EqualValues(1, with.UDFCount, "UDFs in the backup without NoUDFs")
+	})
+
 	s.Run("without", func() {
 		s.removeIndexAndUDF()
 		s.emptyNamespace(serverNamespace)

@@ -29,17 +29,34 @@ import (
 // abort it while it runs. The server needs at least 5 records per second per worker.
 const slowBackupRPS = 50
 
-// TestBackupServerFailure is SB-11: a backup the server cannot carry out, into a
-// bucket that does not exist, ends as ABORTED with AbortOrigin server and a non-empty
-// ErrorReason, which the status passes on as the node reports it. The node may report
-// FAILED first, until the principal aborts the job on every node; that state lasts
-// less than a poll and is not asserted. The wording of the reason is the server's and
-// is not pinned.
+// TestBackupServerFailure is SB-11: a backup the server cannot carry out ends as
+// ABORTED with AbortOrigin server and a non-empty ErrorReason, which the status passes
+// on as the node reports it. Two triggers: a bucket that does not exist, and a profile
+// whose keys the storage rejects. The second also shows the node reads the profile the
+// request names: the other profiles of its credentials file hold good keys. The node
+// may report FAILED first, until the principal aborts the job on every node; that
+// state lasts less than a poll and is not asserted. The wording of the reason is the
+// server's and is not pinned.
 func (s *ServerBackupSuite) TestBackupServerFailure() {
 	s.seedRecordsIn(serverNamespace, setName, 10)
 
-	request := s.backupRequest(infomodels.BackupPolicyFuzzy)
-	request.Bucket = "backup-go-e2e-missing"
+	s.Run("missing bucket", func() {
+		request := s.backupRequest(infomodels.BackupPolicyFuzzy)
+		request.Bucket = "backup-go-e2e-missing"
+		s.assertServerAbort(request)
+	})
+
+	s.Run("wrong profile", func() {
+		request := s.backupRequest(infomodels.BackupPolicyFuzzy)
+		request.Profile = s3WrongProfile
+		s.assertServerAbort(request)
+	})
+}
+
+// assertServerAbort starts request and requires the backup to end ABORTED by the
+// server, with the reason the node reports.
+func (s *ServerBackupSuite) assertServerAbort(request *infomodels.RequestBackup) {
+	s.T().Helper()
 
 	jobID := s.startBackup(request)
 	status := s.waitBackupEnded(jobID)
@@ -48,6 +65,7 @@ func (s *ServerBackupSuite) TestBackupServerFailure() {
 	s.Equal(infomodels.AbortOriginServer, status.AbortOrigin)
 	s.Require().NotEmpty(status.ErrorReason)
 	s.Contains(s.info("backup-status:job-id="+jobID), status.ErrorReason, "the reason as the node reports it")
+	s.T().Logf("reason: %s", status.ErrorReason)
 }
 
 // TestAbortBackup is SB-12: AbortBackup on a running backup ends it as ABORTED with

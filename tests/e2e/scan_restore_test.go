@@ -540,6 +540,7 @@ func (s *ScanBackupSuite) TestRestoreCompact() {
 	}
 
 	want := s.liveRecords(namespace, setName)
+	s.Require().Len(want, len(keys), "not every seeded record was read back")
 
 	plainDir, _ := s.backupToDir(newBackupConfig())
 
@@ -575,8 +576,9 @@ func (s *ScanBackupSuite) TestRestoreCompact() {
 // TestRestoreIndexesAndUDFs is SR-10: a restore into a namespace without the secondary
 // index and the UDF recreates both, and they work: a range query on the index returns
 // exactly the matching records once the index is built, and the UDF runs. NoRecords
-// restores them without any record, and NoIndexes with NoUDFs restores the records
-// without them.
+// restores them without any record. NoIndexes restores the records and the UDF but not
+// the index, NoUDFs the records and the index but not the UDF, and both together
+// restore the records alone.
 func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 	records := s.seedRecords(setName, 20)
 	s.seedIndex()
@@ -623,6 +625,38 @@ func (s *ScanBackupSuite) TestRestoreIndexesAndUDFs() {
 		s.Zero(stats.GetSIndexes())
 		s.Zero(stats.GetUDFs())
 		s.False(s.hasIndexIn(namespace), "index %s restored", indexName)
+		s.False(s.hasUDFFile(), "UDF %s restored", udfName)
+	})
+
+	s.Run("NoIndexes", func() {
+		s.dropIndexAndUDF()
+		s.deleteRecords(records)
+
+		cfg := newRestoreConfig()
+		cfg.NoIndexes = true
+		stats := s.restoreFromDir(cfg, dir)
+
+		s.assertHolds(namespace, setName, records)
+		s.Zero(stats.GetSIndexes())
+		s.EqualValues(1, stats.GetUDFs())
+		s.False(s.hasIndexIn(namespace), "index %s restored", indexName)
+		s.True(s.hasUDFFile(), "UDF %s not restored", udfName)
+	})
+
+	s.Run("NoUDFs", func() {
+		s.dropIndexAndUDF()
+		s.deleteRecords(records)
+
+		cfg := newRestoreConfig()
+		cfg.NoUDFs = true
+		stats := s.restoreFromDir(cfg, dir)
+
+		s.assertHolds(namespace, setName, records)
+		s.EqualValues(1, stats.GetSIndexes())
+		s.Zero(stats.GetUDFs())
+		s.True(s.eventually(backupTimeout, 100*time.Millisecond, func() bool {
+			return s.hasIndexIn(namespace)
+		}), "index %s not restored", indexName)
 		s.False(s.hasUDFFile(), "UDF %s restored", udfName)
 	})
 }
@@ -686,7 +720,7 @@ func (s *ScanBackupSuite) dropIndexAndUDF() {
 }
 
 // hasIndexIn reports whether ns has the index seedIndex creates.
-func (s *Suite) hasIndexIn(ns string) bool {
+func (s *Suite) hasIndexIn(ns string) bool { //nolint:unparam // SR-6 passes mappedNamespace after its Skip (FINDINGS L6).
 	return strings.Contains(s.nodeInfo("sindex-list:ns="+ns), "indexname="+indexName+":")
 }
 

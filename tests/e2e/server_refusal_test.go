@@ -87,7 +87,10 @@ func (s *ServerBackupSuite) assertRefused(err error, code types.ResultCode) {
 // of the same namespace runs is accepted, and both complete with every record. The
 // first, slowed with BackupRPS, is still running when the second ends.
 func (s *ServerBackupSuite) TestBackupAlreadyRunning() {
-	const records = 200
+	// At slowBackupRPS the first backup runs for about 10 s. With 200 records, about
+	// 4 s, the whole test took 5.5 to 6.1 s in ten 8-shard runs, which left the overlap
+	// a thin margin.
+	const records = 500
 
 	s.seedRecordsIn(serverNamespace, setName, records)
 
@@ -101,7 +104,9 @@ func (s *ServerBackupSuite) TestBackupAlreadyRunning() {
 	})
 	s.Require().Equal(infomodels.BackupStateBaseScanActive, running.State, "the first backup ended too soon")
 
+	secondStart := time.Now()
 	second, secondStatus := s.backUp(s.backupRequest(infomodels.BackupPolicyFuzzy))
+	s.T().Logf("the second backup took %s", time.Since(secondStart))
 	s.NotEqual(first, second)
 	s.EqualValues(records, secondStatus.RecsBackedUp)
 

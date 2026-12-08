@@ -41,6 +41,9 @@ const (
 	// s3Profile names the MinIO credentials in the node's ~/.aws/credentials. The
 	// server takes no keys in its commands: a request names only this profile.
 	s3Profile = "e2e-minio"
+	// s3WrongProfile is a profile in the node's credentials file whose keys MinIO
+	// rejects, so a request naming it fails only if the node reads the profile.
+	s3WrongProfile = "e2e-wrong"
 )
 
 const (
@@ -103,7 +106,7 @@ func s3Client(ctx context.Context, s *Suite, endpoint string) *awsS3.Client {
 }
 
 // awsCredentials is the shared credentials file the node reads s3Profile from. It
-// holds the default profile too, for a request that names none.
+// holds the default profile too, for a request that names none, and s3WrongProfile.
 func awsCredentials() string {
 	var file strings.Builder
 
@@ -111,6 +114,9 @@ func awsCredentials() string {
 		fmt.Fprintf(&file, "[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n",
 			profile, minioRootUser, minioRootPassword)
 	}
+
+	fmt.Fprintf(&file, "[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n",
+		s3WrongProfile, "e2e-wrong-user", "e2e-wrong-password")
 
 	return file.String()
 }

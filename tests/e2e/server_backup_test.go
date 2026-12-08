@@ -129,7 +129,8 @@ func (s *ServerBackupSuite) TestBackupSettingsEcho() {
 // TestRequestOmitsUnsetFields is SB-4 end to end: a backup request and a restore
 // request that set only what the server cannot do without are accepted and complete
 // with the server's defaults. That is the namespace, the storage type, the bucket, the
-// region (the server refuses an S3 request without one: "missing 's3-region'") and,
+// region (the server refuses an S3 request without one, "missing 's3-region'", which a
+// subtest checks) and,
 // for MinIO, the endpoint. With no path the backup goes to the root of the bucket, and
 // with no profile the node reads the default profile. Both default to the strict policy: the restore clears the namespace, so a
 // record written after the backup is gone. That the command leaves each unset field
@@ -160,37 +161,63 @@ func (s *ServerBackupSuite) TestRequestOmitsUnsetFields() {
 	s.EqualValues(len(records), restored.Applied)
 	s.assertNamespaceHolds(setName, records)
 	s.assertNamespaceHolds(otherSetName, nil)
+
+	s.Run("no region", func() {
+		noRegion := common
+		noRegion.Region = ""
+
+		_, err := s.serverInfo().StartBackup(s.T().Context(), &infomodels.RequestBackup{RequestCommon: noRegion})
+		s.Require().Error(err)
+		s.Contains(err.Error(), "missing 's3-region'")
+	})
 }
 
 // TestBackupBestEffortFallback is SB-28: a best-effort backup whose filter expression
-// reads the clock (a record's TTL or time since update) commits from its base scan as
-// fuzzy, since no strict cut holds such a filter, and says why in FallbackReason, in
-// its status and in its metadata. ABS reports the consistency a backup achieved and
-// the reason it fell back. A modified-time bound is not a clock filter: with one, a
-// best-effort backup runs as strict.
+// reads the clock commits from its base scan as fuzzy, since no strict cut holds such a
+// filter, and says why in FallbackReason, in its status and in its metadata. The
+// metadata has no checkpoint, and a BaseScanEndMs within the job's run. Both clock
+// filters are tested: the time since the record's update and its TTL. ABS reports the
+// consistency a backup achieved and the reason it fell back.
 func (s *ServerBackupSuite) TestBackupBestEffortFallback() {
 	s.seedRecordsIn(serverNamespace, setName, 10)
 
-	// Every record matches: the expression only has to read the clock.
-	filter, expErr := as.ExpGreaterEq(as.ExpSinceUpdate(), as.ExpIntVal(0)).Base64()
-	s.Require().NoError(expErr)
+	// Every record matches either: the expressions only have to read the clock. A
+	// record that never expires has a TTL of -1.
+	filters := []struct {
+		name string
+		exp  *as.Expression
+	}{
+		{name: "since update", exp: as.ExpGreaterEq(as.ExpSinceUpdate(), as.ExpIntVal(0))},
+		{name: "TTL", exp: as.ExpGreaterEq(as.ExpTTL(), as.ExpIntVal(-1))},
+	}
 
-	request := s.backupRequest(infomodels.BackupPolicyBestEffort)
-	request.FilterExp = filter
+	for _, f := range filters {
+		s.Run(f.name, func() {
+			filter, expErr := f.exp.Base64()
+			s.Require().NoError(expErr)
 
-	jobID, status := s.backUp(request)
+			request := s.backupRequest(infomodels.BackupPolicyBestEffort)
+			request.FilterExp = filter
 
-	s.Equal(infomodels.BackupPolicyBestEffort, status.Policy)
-	s.Equal(infomodels.ConsistencyFuzzy, status.AchievedConsistency)
-	s.NotEmpty(status.FallbackReason)
-	s.EqualValues(10, status.RecsBackedUp)
+			jobID, status := s.backUp(request)
 
-	meta, err := s.lister().GetMetadata(s.T().Context(), jobID)
-	s.Require().NoError(err)
+			s.Equal(infomodels.BackupPolicyBestEffort, status.Policy)
+			s.Equal(infomodels.ConsistencyFuzzy, status.AchievedConsistency)
+			s.NotEmpty(status.FallbackReason)
+			s.EqualValues(10, status.RecsBackedUp)
 
-	s.Equal(listermodels.BackupPolicyBestEffort, meta.BackupPolicy)
-	s.Equal(listermodels.AchievedConsistencyFuzzy, meta.AchievedConsistency)
-	s.Equal(status.FallbackReason, meta.FallbackReason)
-	s.Zero(meta.CheckpointMs, "a fuzzy backup has no checkpoint")
-	s.Positive(meta.BaseScanEndMs)
+			meta, err := s.lister().GetMetadata(s.T().Context(), jobID)
+			s.Require().NoError(err)
+
+			s.Equal(listermodels.BackupPolicyBestEffort, meta.BackupPolicy)
+			s.Equal(listermodels.AchievedConsistencyFuzzy, meta.AchievedConsistency)
+			s.Equal(status.FallbackReason, meta.FallbackReason)
+			s.Zero(meta.CheckpointMs, "a fuzzy backup has no checkpoint")
+
+			finished := s.waitBackupFinishTime(jobID).FinishTime
+			scanEnd := citrusleafTime(meta.BaseScanEndMs)
+			s.False(scanEnd.Before(status.StartTime), "base scan end %s before the start %s", scanEnd, status.StartTime)
+			s.False(scanEnd.After(finished), "base scan end %s after the finish %s", scanEnd, finished)
+		})
+	}
 }

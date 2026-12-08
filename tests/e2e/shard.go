@@ -62,6 +62,9 @@ type shard struct {
 // is set.
 var ownShard *shard
 
+// runners are the runner names of the suites useShardFromEnv dealt.
+var runners map[string]bool
+
 // useShardFromEnv deals the test methods of suites, by runner name, over the shards,
 // and makes ownShard the one envShard names. A value that names no shard is an error,
 // since a process that takes no test would pass.
@@ -75,6 +78,11 @@ func useShardFromEnv(suites map[string]any) error {
 	}
 
 	ownShard = dealShards(testNames(suites), total)[index-1]
+
+	runners = make(map[string]bool, len(suites))
+	for runner := range suites {
+		runners[runner] = true
+	}
 
 	return nil
 }
@@ -155,7 +163,14 @@ func (s *shard) ownsAnyOf(runner string) bool {
 
 // skipSuiteOfOtherShards skips the whole suite when this shard owns none of its tests,
 // so that it starts no container for it. Every SetupSuite calls it first.
+//
+// A suite whose runner is not in suites is dealt to no shard, so it would be skipped
+// in every process: it fails instead.
 func (s *Suite) skipSuiteOfOtherShards() {
+	if !runners[s.T().Name()] {
+		s.T().Fatalf("runner %s is not in suites (suite_test.go), so no shard would run it", s.T().Name())
+	}
+
 	if !ownShard.ownsAnyOf(s.T().Name()) {
 		s.T().Skipf("every test runs in another shard: this is %d of %d", ownShard.index, ownShard.total)
 	}

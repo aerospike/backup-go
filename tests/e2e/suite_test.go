@@ -33,7 +33,7 @@ type ScanBackupSuite struct {
 
 // ServerBackupSuite runs server-side backup and restore jobs (backup.ServerBackupInfo)
 // on a single node of a server build that has them, through a MinIO bucket. It pins
-// the guarantees SB-1 to SB-27 that aerospike-backup-service relies on; see README.md.
+// the guarantees SB-1 to SB-32 (except SB-26) that aerospike-backup-service relies on; see README.md.
 // It is skipped when no such server build is available.
 type ServerBackupSuite struct {
 	ServerClusterSuite
@@ -49,8 +49,8 @@ type MultiNodeServerSuite struct {
 // multiNodeCount is the number of nodes MultiNodeServerSuite starts.
 const multiNodeCount = 2
 
-// TestMain pulls every image up front, in parallel, before the suites run one
-// after another.
+// TestMain deals the tests over the shards (shard.go) before any suite runs. The
+// first suite that starts a container pulls every image (images.go).
 func TestMain(m *testing.M) {
 	if err := useShardFromEnv(suites); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)

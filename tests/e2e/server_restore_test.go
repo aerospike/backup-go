@@ -142,7 +142,8 @@ func (s *ServerBackupSuite) TestRestoreStrictChain() {
 	})
 
 	s.Run("SB-29 statistics", func() {
-		s.assertStrictStatistics(fullID, full)
+		fullStats := s.assertStrictStatistics(fullID, full)
+		s.EqualValues(restoreRecords, fullStats.RecordCount, "the records seeded")
 		s.assertStrictStatistics(incrID, incr)
 	})
 
@@ -291,8 +292,10 @@ func (s *ServerBackupSuite) TestRestoreSetList() {
 const slowRestoreRPS = 50
 
 // TestAbortRestoreThenOpen is SB-20: AbortRestore on a running strict restore ends it as
-// ABORTED with AbortOrigin operator, and leaves the namespace gated. OpenRestore right
-// after the abort opens it, and it then takes writes.
+// ABORTED with AbortOrigin operator, and leaves the namespace gated: a write is refused.
+// OpenRestore right after the abort opens it, and it then takes writes. Its subtest is
+// SB-31: a cold restore of corrupt segments ends ABORTED by the server, keeps the
+// namespace gated, and OpenRestore opens it.
 func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 	s.seedRecordsIn(serverNamespace, setName, progressRecords)
 	backupID, _ := s.backUp(s.backupRequest(infomodels.BackupPolicyStrict))
@@ -399,8 +402,10 @@ func (s *ServerClusterSuite) corruptSegments(jobID string) {
 }
 
 // assertStrictStatistics is SB-29: GetStatistics of the strict backup jobID counts what
-// the job's final status reports. ABS shows these counts for every backup.
-func (s *ServerBackupSuite) assertStrictStatistics(jobID string, status *infomodels.ResponseBackupState) {
+// the job's final status reports. ABS shows these counts for every backup. It returns
+// the statistics, for the caller to anchor the counts.
+func (s *ServerClusterSuite) assertStrictStatistics(jobID string, status *infomodels.ResponseBackupState,
+) listermodels.Statistics {
 	s.T().Helper()
 
 	stats, err := s.lister().GetStatistics(s.T().Context(), jobID)
@@ -412,11 +417,13 @@ func (s *ServerBackupSuite) assertStrictStatistics(jobID string, status *infomod
 	s.Positive(stats.IncrRecordCount, "%s: a strict backup's incremental round", jobID)
 	s.Positive(stats.ByteCount, jobID)
 	s.Positive(stats.FileCount, jobID)
+
+	return stats
 }
 
 // assertStrictMetadata is SB-30: the metadata of the complete strict backup jobID says
 // its type, the consistency it achieved, and a checkpoint, in Citrusleaf epoch
-// milliseconds, within the job's run. ABS takes the checkpoint as the time the backup
+// milliseconds, within the job's run: from its start to its finish time. ABS takes the checkpoint as the time the backup
 // is consistent to. It returns the metadata.
 func (s *ServerBackupSuite) assertStrictMetadata(jobID string, status *infomodels.ResponseBackupState,
 	backupType listermodels.BackupType,
@@ -431,10 +438,11 @@ func (s *ServerBackupSuite) assertStrictMetadata(jobID string, status *infomodel
 	s.Equal(listermodels.AchievedConsistencyStrict, meta.AchievedConsistency, jobID)
 	s.Zero(meta.BaseScanEndMs, "%s: a strict backup has no base scan end", jobID)
 
+	finished := s.waitBackupFinishTime(jobID).FinishTime
 	checkpoint := citrusleafTime(meta.CheckpointMs)
 	s.False(checkpoint.Before(status.StartTime), "%s: checkpoint %s before the start %s",
 		jobID, checkpoint, status.StartTime)
-	s.False(checkpoint.After(time.Now()), "%s: checkpoint %s in the future", jobID, checkpoint)
+	s.False(checkpoint.After(finished), "%s: checkpoint %s after the finish %s", jobID, checkpoint, finished)
 
 	return meta
 }

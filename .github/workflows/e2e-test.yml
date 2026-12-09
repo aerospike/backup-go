@@ -1,0 +1,200 @@
+name: E2E tests
+
+# Runs the end-to-end tests in tests/e2e, sharded, with the server-side backup suites
+# against the newest preview image of the server branch that has server-side backup. The
+# image is private: the job pulls it with a JFrog token it gets over OIDC, which GitHub
+# does not grant to pull requests from forks, and with the FEATURES_CONF secret, which
+# Dependabot runs do not get. Those run the scan suite only; the server suites skip, and
+# the job summary says why.
+#
+# Needs, set by a repository admin:
+#   vars.JF_ARTIFACTORY_URL, vars.JF_ARTIFACTORY_REGISTRY_URL, vars.JF_PROJECT,
+#   vars.JF_OIDC_PROVIDER, vars.JF_OIDC_AUDIENCE: JFrog, with an OIDC identity mapping
+#     that trusts this repository's push, pull_request and workflow_dispatch runs and may
+#     read database-docker-dev-local.
+#   secrets.FEATURES_CONF: an Enterprise feature key file the server image starts with.
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+    inputs:
+      server-backup-branch:
+        description: Server branch whose newest preview image the server suites start
+        default: backup-restore2
+      shards:
+        description: Processes the tests are split over
+        default: '8'
+      runs:
+        description: Times the whole package runs, to find flaky tests
+        default: '1'
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  IMAGE_REPO: ${{ vars.JF_ARTIFACTORY_REGISTRY_URL }}/database-docker-dev-local/aerospike-server-enterprise
+  # Fork pull requests get no OIDC token, and Dependabot runs no Actions secrets.
+  PRIVATE_IMAGES: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+
+jobs:
+  e2e:
+    name: E2E tests
+    runs-on: ubuntu-latest
+    # A run takes about 3 minutes at 8 shards.
+    timeout-minutes: 90
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Say why the server suites skip
+        if: env.PRIVATE_IMAGES != 'true'
+        env:
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [[ "$ACTOR" == 'dependabot[bot]' ]]; then
+            reason="a Dependabot run gets no Actions secrets"
+          else
+            reason="a pull request from a fork gets no JFrog OIDC token"
+          fi
+          echo "Server suites skipped: $reason. Only the scan suite runs." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Login to JFrog
+        if: env.PRIVATE_IMAGES == 'true'
+        uses: step-security/setup-jfrog-cli@9d5fe0e81fc593a6c0c39bf83ad9a7b45587eed0 # v5.3.1
+        env:
+          JF_URL: ${{ vars.JF_ARTIFACTORY_URL }}
+          JF_PROJECT: ${{ vars.JF_PROJECT }}
+        with:
+          oidc-provider-name: ${{ vars.JF_OIDC_PROVIDER }}
+          oidc-audience: ${{ vars.JF_OIDC_AUDIENCE }}
+
+      - name: Pick the server image
+        if: env.PRIVATE_IMAGES == 'true'
+        env:
+          REGISTRY: ${{ vars.JF_ARTIFACTORY_REGISTRY_URL }}
+          SERVER_BACKUP_BRANCH: ${{ inputs.server-backup-branch || 'backup-restore2' }}
+        run: |
+          jf docker login "$REGISTRY"
+
+          # The newest preview image of the branch: its tags carry the branch, the version
+          # and the build time.
+          query=$(jq -nc --arg path "aerospike-server-enterprise/preview-${SERVER_BACKUP_BRANCH}-*" \
+            '{repo: "database-docker-dev-local", path: {"$match": $path}, name: "list.manifest.json"}')
+          server_tag=$(jf rt curl -s -XPOST /api/search/aql -H 'Content-Type: text/plain' \
+            -d "items.find($query).include(\"repo\",\"path\",\"name\",\"created\").sort({\"\$desc\":[\"created\"]}).limit(1)" \
+            | jq -r '.results[0].path // empty | sub("^aerospike-server-enterprise/"; "")')
+          if [[ -z "$server_tag" ]]; then
+            echo "::error::No preview image of server branch $SERVER_BACKUP_BRANCH"
+            exit 1
+          fi
+
+          image="$IMAGE_REPO:$server_tag"
+          docker pull -q "$image" > /dev/null
+          version=$(docker inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.version" }} ({{ index .Config.Labels "org.opencontainers.image.revision" }})')
+          {
+            echo "BACKUP_GO_E2E_SERVER_IMAGE=$image"
+            echo "BACKUP_GO_E2E_REQUIRE_SERVER=1"
+          } >> "$GITHUB_ENV"
+          {
+            echo "| Suite | Image | Version |"
+            echo "|---|---|---|"
+            echo "| server-side backup | \`${image##*/}\` | $version |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the feature key
+        if: env.PRIVATE_IMAGES == 'true'
+        env:
+          FEATURES_CONF: ${{ secrets.FEATURES_CONF }}
+        run: |
+          if [[ -z "$FEATURES_CONF" ]]; then
+            echo "::error::The FEATURES_CONF secret is not set"
+            exit 1
+          fi
+
+          printf '%s\n' "$FEATURES_CONF" > "$RUNNER_TEMP/features.conf"
+          echo "BACKUP_GO_E2E_FEATURES_CONF=$RUNNER_TEMP/features.conf" >> "$GITHUB_ENV"
+
+      - name: E2E tests
+        env:
+          SHARDS: ${{ inputs.shards || '8' }}
+          RUNS: ${{ inputs.runs || '1' }}
+        # Every run goes on after a failure, so that a repeat counts each test's failures.
+        run: |
+          for input in "SHARDS=$SHARDS" "RUNS=$RUNS"; do
+            if [[ ! "${input#*=}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::${input%%=*} must be a positive integer, not '${input#*=}'"
+              exit 1
+            fi
+          done
+
+          failed=0
+          unexplained=0
+          for run in $(seq "$RUNS"); do
+            echo "::group::Run $run of $RUNS"
+            if make test-e2e E2E_SHARDS="$SHARDS" E2E_TIMEOUT=15m; then
+              result=ok
+            else
+              result=FAILED
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+
+            mkdir -p "build/e2e/run-$run"
+            mv build/e2e/shard-*.log "build/e2e/run-$run/" 2>/dev/null || true
+            if [[ $result == FAILED ]] && ! grep -q -s -- '--- FAIL' build/e2e/run-"$run"/shard-*.log; then
+              unexplained=$((unexplained + 1))
+            fi
+            echo "Run $run: $result"
+          done
+
+          # A failed test method is the line "    --- FAIL: <runner>/<method>", indented
+          # once; its subtests are indented further and not counted again. A suite whose
+          # runner failed with no failed method failed in its own setup, and counts as
+          # the suite itself. Each test runs in one shard, so a line counts one run.
+          {
+            echo "### $((RUNS - failed)) of $RUNS runs passed"
+            echo
+            if [[ $unexplained -gt 0 ]]; then
+              echo "$unexplained failed runs have no failed test in their logs: see the logs."
+              echo
+            fi
+            echo "| Test | Failed runs |"
+            echo "|---|---|"
+            for log in build/e2e/run-*/shard-*.log; do
+              [[ -f "$log" ]] || continue
+              grep -o -E '^    --- FAIL: Test[A-Za-z0-9_]+/Test[A-Za-z0-9_]+' "$log" | sed 's/^    --- FAIL: //'
+              for suite in $(grep -o -E '^--- FAIL: Test[A-Za-z0-9_]+' "$log" | sed 's/^--- FAIL: //'); do
+                grep -q -E "^    --- FAIL: $suite/" "$log" || echo "$suite (the suite itself)"
+              done
+            done | sort | uniq -c \
+              | awk -v runs="$RUNS" '{ n = $1; $1 = ""; sub(/^ /, ""); print "| `" $0 "` | " n " of " runs " |" }'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [[ $failed -eq 0 ]]
+
+      # The logs hold the server's own log lines, so they are kept a day, and only to read
+      # a failure.
+      - name: Upload the shard logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs
+          path: build/e2e/run-*/*.log
+          if-no-files-found: ignore
+          retention-days: 1

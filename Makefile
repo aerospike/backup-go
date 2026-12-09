@@ -53,6 +53,30 @@ test-race:
 test-integration:
 	$(GO) test -tags=$(INTEGRATION_TAG) $(GO_TEST_FLAGS) ./...
 
+# End-to-end tests only. They start their own Aerospike in Docker, so they need
+# Docker running but not `make integration-up` (see tests/e2e/README.md).
+# E2E_SHARDS splits the e2e tests over that many processes run at once, each with its
+# own containers; see tests/e2e/shard.go. E2E_TIMEOUT bounds one process. A shard's
+# output goes to $(E2E_DIR)/shard-<n>.log.
+E2E_SHARDS ?= 1
+E2E_TIMEOUT ?= 30m
+E2E_DIR = $(CURDIR)/build/e2e
+
+.PHONY: test-e2e
+test-e2e:
+ifeq ($(E2E_SHARDS),1)
+	$(GO) test -tags=$(INTEGRATION_TAG) -count=1 -v -timeout=$(E2E_TIMEOUT) ./tests/e2e/...
+else
+	mkdir -p $(E2E_DIR)
+	$(GO) test -c -tags=$(INTEGRATION_TAG) -o $(E2E_DIR)/e2e.test ./tests/e2e
+	cd tests/e2e && seq $(E2E_SHARDS) | xargs -P $(E2E_SHARDS) -n 1 sh -c '\
+		log=$(E2E_DIR)/shard-$$1.log; \
+		BACKUP_GO_E2E_SHARD=$$1/$(E2E_SHARDS) $(E2E_DIR)/e2e.test \
+			-test.v -test.count=1 -test.timeout=$(E2E_TIMEOUT) > $$log 2>&1 \
+		&& echo "shard $$1: ok" \
+		|| { grep -e "--- FAIL" $$log; echo "shard $$1: FAILED, see $$log"; exit 1; }' sh
+endif
+
 .PHONY: integration-up integration-down integration-status integration-restart
 integration-up:
 	$(INTEGRATION_SERVICES) up

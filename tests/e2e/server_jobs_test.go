@@ -33,10 +33,9 @@ const slowBackupRPS = 50
 // ABORTED with AbortOrigin server and a non-empty ErrorReason, which the status passes
 // on as the node reports it. Two triggers: a bucket that does not exist, and a profile
 // whose keys the storage rejects. The second also shows the node reads the profile the
-// request names: the other profiles of its credentials file hold good keys. The node
-// may report FAILED first, until the principal aborts the job on every node; that
-// state lasts less than a poll and is not asserted. The wording of the reason is the
-// server's and is not pinned.
+// request names: the other profiles of its credentials file hold good keys. It also
+// runs SB-33: the node reports FAILED first, with no finish time, and the job goes on
+// to ABORTED. The wording of the reason is the server's and is not pinned.
 func (s *ServerBackupSuite) TestBackupServerFailure() {
 	s.seedRecordsIn(serverNamespace, setName, 10)
 
@@ -59,8 +58,33 @@ func (s *ServerBackupSuite) assertServerAbort(request *infomodels.RequestBackup)
 	s.T().Helper()
 
 	jobID := s.startBackup(request)
-	status := s.waitBackupEnded(jobID)
 
+	var states []infomodels.BackupState
+
+	status := s.pollBackupEvery(jobID, serverJobTimeout, failedPollInterval,
+		func(status *infomodels.ResponseBackupState) bool {
+			if len(states) == 0 || states[len(states)-1] != status.State {
+				states = append(states, status.State)
+			}
+
+			if status.State == infomodels.BackupStateFailed {
+				s.Zero(status.FinishTime, "SB-33: a FAILED backup has a finish time")
+			}
+
+			return backupEnded(status.State)
+		})
+	s.T().Logf("states: %v", states)
+
+	s.Contains(states, infomodels.BackupStateFailed, "SB-33: the node never reported FAILED")
+	s.Equal(infomodels.BackupStateAborted, status.State)
+
+	if status.AbortOrigin == "" {
+		s.T().Logf("ABORTED read with no abort origin; the node reports: %s", s.info("backup-status:job-id="+jobID))
+	}
+
+	// Read early, ABORTED can come before its origin: the origin and the reason are
+	// read once the job has its finish time.
+	status = s.waitBackupFinishTime(jobID)
 	s.Equal(infomodels.BackupStateAborted, status.State)
 	s.Equal(infomodels.AbortOriginServer, status.AbortOrigin)
 	s.Require().NotEmpty(status.ErrorReason)

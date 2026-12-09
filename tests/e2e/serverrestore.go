@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"strings"
+	"time"
 
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
 )
@@ -72,15 +73,24 @@ func restoreEnded(state infomodels.RestoreState) bool {
 	return state == infomodels.RestoreStateComplete || state == infomodels.RestoreStateAborted
 }
 
-// pollRestore polls the restore jobID of ns until done accepts its status, and
-// returns that status.
+// pollRestore polls the restore jobID of ns every pollInterval until done accepts its
+// status, and returns that status.
 func (s *ServerClusterSuite) pollRestore(ns, jobID string, done func(*infomodels.ResponseRestoreState) bool,
+) *infomodels.ResponseRestoreState {
+	s.T().Helper()
+
+	return s.pollRestoreEvery(ns, jobID, pollInterval, done)
+}
+
+// pollRestoreEvery is pollRestore with its own interval.
+func (s *ServerClusterSuite) pollRestoreEvery(ns, jobID string, interval time.Duration,
+	done func(*infomodels.ResponseRestoreState) bool,
 ) *infomodels.ResponseRestoreState {
 	s.T().Helper()
 
 	var status *infomodels.ResponseRestoreState
 
-	ok := s.eventually(serverJobTimeout, pollInterval, func() bool {
+	ok := s.eventually(serverJobTimeout, interval, func() bool {
 		var err error
 
 		status, err = s.serverInfo().GetRestoreStatus(s.T().Context(), ns, jobID)

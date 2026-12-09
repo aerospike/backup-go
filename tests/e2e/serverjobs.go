@@ -96,9 +96,18 @@ func (s *ServerClusterSuite) waitBackupEnded(jobID string) *infomodels.ResponseB
 	})
 }
 
-// pollBackup polls the backup jobID until done accepts its status, for at most
-// timeout, and returns that status.
+// pollBackup polls the backup jobID every pollInterval until done accepts its status,
+// for at most timeout, and returns that status.
 func (s *ServerClusterSuite) pollBackup(jobID string, timeout time.Duration,
+	done func(*infomodels.ResponseBackupState) bool,
+) *infomodels.ResponseBackupState {
+	s.T().Helper()
+
+	return s.pollBackupEvery(jobID, timeout, pollInterval, done)
+}
+
+// pollBackupEvery is pollBackup with its own interval.
+func (s *ServerClusterSuite) pollBackupEvery(jobID string, timeout, interval time.Duration,
 	done func(*infomodels.ResponseBackupState) bool,
 ) *infomodels.ResponseBackupState {
 	s.T().Helper()
@@ -108,7 +117,7 @@ func (s *ServerClusterSuite) pollBackup(jobID string, timeout time.Duration,
 		err    error
 	)
 
-	ok := s.eventually(timeout, pollInterval, func() bool {
+	ok := s.eventually(timeout, interval, func() bool {
 		status, err = s.serverInfo().GetBackupStatus(s.T().Context(), jobID)
 		s.Require().NoError(err)
 

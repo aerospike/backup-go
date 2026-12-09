@@ -295,7 +295,9 @@ const slowRestoreRPS = 50
 // ABORTED with AbortOrigin operator, and leaves the namespace gated: a write is refused.
 // OpenRestore right after the abort opens it, and it then takes writes. Its subtest is
 // SB-31: a cold restore of corrupt segments ends ABORTED by the server, keeps the
-// namespace gated, and OpenRestore opens it.
+// namespace gated, and OpenRestore opens it. That subtest also runs SB-33 for a
+// restore: the node reports FAILED first, with no finish time, and the job goes on to
+// ABORTED.
 func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 	s.seedRecordsIn(serverNamespace, setName, progressRecords)
 	backupID, _ := s.backUp(s.backupRequest(infomodels.BackupPolicyStrict))
@@ -347,15 +349,29 @@ func (s *ServerBackupSuite) TestAbortRestoreThenOpen() {
 		failedID, err := info.StartRestore(ctx, s.restoreRequest(infomodels.RestorePolicyStrict, backupID))
 		s.Require().NoError(err)
 
-		ended := s.pollRestore(serverNamespace, failedID, func(status *infomodels.ResponseRestoreState) bool {
-			if status.Clear == infomodels.ClearStateRequired {
-				s.Require().NoError(info.ClearRestoreStorage(ctx, serverNamespace, failedID))
+		var states []infomodels.RestoreState
 
-				return false
-			}
+		ended := s.pollRestoreEvery(serverNamespace, failedID, failedPollInterval,
+			func(status *infomodels.ResponseRestoreState) bool {
+				if len(states) == 0 || states[len(states)-1] != status.State {
+					states = append(states, status.State)
+				}
 
-			return restoreEnded(status.State)
-		})
+				if status.State == infomodels.RestoreStateFailed {
+					s.Zero(status.FinishTime, "SB-33: a FAILED restore has a finish time")
+				}
+
+				if status.Clear == infomodels.ClearStateRequired {
+					s.Require().NoError(info.ClearRestoreStorage(ctx, serverNamespace, failedID))
+
+					return false
+				}
+
+				return restoreEnded(status.State)
+			})
+		s.T().Logf("states: %v", states)
+
+		s.Contains(states, infomodels.RestoreStateFailed, "SB-33: the node never reported FAILED")
 		s.Require().Equal(infomodels.RestoreStateAborted, ended.State, "the restore of a corrupt backup")
 		s.Equal(infomodels.AbortOriginServer, ended.AbortOrigin)
 		s.NotEmpty(ended.ErrorReason)

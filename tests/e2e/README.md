@@ -119,7 +119,7 @@ tested (FINDINGS, delegated table).
 
 ## Server-side backup guarantees (part 1)
 
-Status: reviewed by ABS. **Implemented: SB-1 to SB-32.** It lists what backup-go's e2e tests pin about
+Status: reviewed by ABS. **Implemented: SB-1 to SB-33.** It lists what backup-go's e2e tests pin about
 server-side backup and restore, so that aerospike-backup-service (ABS) can rely on it instead of
 testing it again. Each guarantee has a stable ID; ABS cites the ID, so an ID is never reused
 or renumbered. Each guarantee has a `Test*` method on `ServerBackupSuite`, named in
@@ -225,6 +225,7 @@ P1 is needed by ABS to drop its own tests; P2 is coverage ABS cannot get anywher
 | SB-30 | The metadata of a strict chain holds what ABS builds chains from: `BackupType` full or incremental, `ModifiedAfterUnixS` as requested on the incremental and 0 on the full, `AchievedConsistency` strict, no `BaseScanEndMs`, and a `CheckpointMs` in Citrusleaf epoch milliseconds within each job's run, from its `StartTime` to its `FinishTime`, later on the incremental. | `GetMetadata`; `BackupType`, `ModifiedAfterUnixS`, `CheckpointMs`, `BaseScanEndMs` | strict | P1 | `TestRestoreStrictChain`, subtest SB-30 |
 | SB-31 | A cold restore of a backup whose segments are corrupt ends `ABORTED` with `AbortOrigin` = server and an `ErrorReason`, and keeps the namespace gated. `OpenRestore` then opens it to writes. ABS opens the namespace on this path. | `StartRestore`, `GetRestoreStatus`, `OpenRestore`; `NsState` | strict | P1 | `TestAbortRestoreThenOpen`, subtest SB-31 |
 | SB-32 | A fuzzy restore of `BackupIDs=full,incr`, both strict, into an emptied namespace applies the durable deletes and updates of the second backup. Unlike SB-16, where a fuzzy restore of one backup applies no deletes, a chain carries the deletes it recorded. `Deletes` counts each tombstone copy: the incremental backup holds one per round that read it, so the test pins a range, from the deletes (one round read each) to twice them (both rounds did). *Run:* 20 for 10 deletes, where the strict restore of the same chain counts 10 (FINDINGS S1). ABS restores a full backup and the strict backups after it as one job of either policy. | `BackupIDs`, `Policy` fuzzy; `Deletes`, `BackupEntries` | fuzzy | P1 | `TestRestoreStrictChain`, subtest SB-32 |
+| SB-33 | FAILED is not where a job ends. A node that fails the job reports FAILED with no finish time, and the job goes on: on one node it ends `ABORTED` with `AbortOrigin` = server and a finish time. *Run:* a backup goes INIT, FAILED, ABORTED; a cold restore of corrupt segments ACTIVE, FAILED, ABORTED. The library calls FAILED final (FINDINGS L7); ABS must not stop polling there. | `GetBackupStatus`, `GetRestoreStatus`; `State`, `FinishTime`, `AbortOrigin` | fuzzy, strict | P1 | `TestBackupServerFailure`; `TestAbortRestoreThenOpen`, subtest SB-31 |
 
 The values ABS switches on are asserted literally wherever a test observes them, so a rename
 fails here first:

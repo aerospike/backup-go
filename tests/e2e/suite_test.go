@@ -33,7 +33,7 @@ type ScanBackupSuite struct {
 
 // ServerBackupSuite runs server-side backup and restore jobs (backup.ServerBackupInfo)
 // on a single node of a server build that has them, through a MinIO bucket. It pins
-// the guarantees SB-1 to SB-32 (except SB-26) that aerospike-backup-service relies on; see README.md.
+// the guarantees SB-1 to SB-33 (except SB-26) that aerospike-backup-service relies on; see README.md.
 // It is skipped when no such server build is available.
 type ServerBackupSuite struct {
 	ServerClusterSuite

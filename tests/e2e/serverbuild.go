@@ -80,6 +80,9 @@ const (
 	serverInfoTimeout = 10 * time.Second
 	// pollInterval is how often a job's status is read while waiting on it.
 	pollInterval = 250 * time.Millisecond
+	// failedPollInterval is how often SB-33 reads a failing job's status, to catch the
+	// FAILED its node reports for under a second before the job is ABORTED.
+	failedPollInterval = 5 * time.Millisecond
 	// truncatePollInterval is how often emptyNamespace asks whether a truncate,
 	// which takes milliseconds, has ended.
 	truncatePollInterval = 20 * time.Millisecond

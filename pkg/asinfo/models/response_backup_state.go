@@ -467,12 +467,6 @@ func (s *ResponseBackupState) IsFinished() bool {
 	return !s.FinishTime.IsZero()
 }
 
-// Committed reports whether the job committed its backup. A FAILED or ABORTED
-// node of a committed job holds a share that may not be durable.
-func (s *ResponseBackupState) Committed() bool {
-	return s.AchievedConsistency != ""
-}
-
 // add merges the figures of a single node into s, see [MergeResponseBackupStates].
 func (s *ResponseBackupState) add(n *ResponseBackupState) {
 	s.JobID = firstKnownName(s.JobID, n.JobID)

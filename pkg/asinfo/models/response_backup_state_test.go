@@ -671,76 +671,64 @@ func TestMergeResponseBackupStates(t *testing.T) {
 	}
 }
 
-// TestResponseBackupState_IsFinishedCommitted drives the merged status of a job
-// through the node rows the server reports as the job ends.
-func TestResponseBackupState_IsFinishedCommitted(t *testing.T) {
+// TestResponseBackupState_IsFinished checks the merged status of a job against
+// the node rows the server reports as the job ends.
+func TestResponseBackupState_IsFinished(t *testing.T) {
 	t.Parallel()
 
-	complete := &ResponseBackupState{
-		JobID: testJobID, Namespace: testNamespace, State: BackupStateComplete,
-		FinishTime: testFinishTime, AchievedConsistency: ConsistencyStrict,
+	row := func(state BackupState, finish time.Time) *ResponseBackupState {
+		return &ResponseBackupState{JobID: testJobID, Namespace: testNamespace, State: state, FinishTime: finish}
 	}
+	unfinished := time.Time{}
 
 	tests := []struct {
-		name          string
-		statuses      []*ResponseBackupState
-		wantFinished  bool
-		wantCommitted bool
-		wantState     BackupState
+		name         string
+		statuses     []*ResponseBackupState
+		wantFinished bool
+		wantState    BackupState
 	}{
 		{
-			name:          "complete on every node",
-			statuses:      []*ResponseBackupState{complete, complete},
-			wantFinished:  true,
-			wantCommitted: true,
-			wantState:     BackupStateComplete,
+			name: "complete on every node",
+			statuses: []*ResponseBackupState{
+				row(BackupStateComplete, testFinishTime), row(BackupStateComplete, testFinishTime),
+			},
+			wantFinished: true,
+			wantState:    BackupStateComplete,
 		},
 		{
-			name: "committed around a node that stays failed",
-			statuses: []*ResponseBackupState{complete, {
-				JobID: testJobID, Namespace: testNamespace, State: BackupStateFailed,
-				FinishTime: testFinishTime, AchievedConsistency: ConsistencyStrict, ErrorReason: testErrorReason,
-			}},
-			wantFinished:  true,
-			wantCommitted: true,
-			wantState:     BackupStateFailed,
+			name: "complete, a node still flushing",
+			statuses: []*ResponseBackupState{
+				row(BackupStateComplete, testFinishTime), row(BackupStateComplete, unfinished),
+			},
+			wantState: BackupStateComplete,
 		},
 		{
-			name: "failed node not torn down yet",
-			statuses: []*ResponseBackupState{complete, {
-				JobID: testJobID, Namespace: testNamespace, State: BackupStateFailed, ErrorReason: testErrorReason,
-			}},
-			wantCommitted: true,
-			wantState:     BackupStateFailed,
-		},
-		{
-			name: "stub not retired yet",
-			statuses: []*ResponseBackupState{complete, {
-				JobID: testJobID, Namespace: infoNoName, State: BackupStateFailed, ErrorReason: testErrorReason,
-			}},
-			wantCommitted: true,
-			wantState:     BackupStateFailed,
+			name: "failed on every node, not aborted yet",
+			statuses: []*ResponseBackupState{
+				row(BackupStateFailed, unfinished), row(BackupStateFailed, unfinished),
+			},
+			wantState: BackupStateFailed,
 		},
 		{
 			name: "aborted on every node",
 			statuses: []*ResponseBackupState{
-				{
-					JobID: testJobID, Namespace: testNamespace, State: BackupStateAborted,
-					FinishTime: testFinishTime, AbortOrigin: AbortOriginServer, ErrorReason: testErrorReason,
-				},
-				{
-					JobID: testJobID, Namespace: testNamespace, State: BackupStateAborted,
-					FinishTime: testFinishTime, AbortOrigin: AbortOriginServer,
-				},
+				row(BackupStateAborted, testFinishTime), row(BackupStateAborted, testFinishTime),
 			},
 			wantFinished: true,
 			wantState:    BackupStateAborted,
 		},
 		{
+			name: "finished with a failed node",
+			statuses: []*ResponseBackupState{
+				row(BackupStateComplete, testFinishTime), row(BackupStateFailed, testFinishTime),
+			},
+			wantFinished: true,
+			wantState:    BackupStateFailed,
+		},
+		{
 			name: "running",
 			statuses: []*ResponseBackupState{
-				{JobID: testJobID, Namespace: testNamespace, State: BackupStateBaseScanActive},
-				{JobID: testJobID, Namespace: testNamespace, State: BackupStateBaseScanDone},
+				row(BackupStateBaseScanActive, unfinished), row(BackupStateBaseScanDone, unfinished),
 			},
 			wantState: BackupStateBaseScanActive,
 		},
@@ -753,8 +741,7 @@ func TestResponseBackupState_IsFinishedCommitted(t *testing.T) {
 			got := MergeResponseBackupStates(tt.statuses)
 
 			require.NotNil(t, got)
-			assert.Equal(t, tt.wantFinished, got.IsFinished(), "finished")
-			assert.Equal(t, tt.wantCommitted, got.Committed(), "committed")
+			assert.Equal(t, tt.wantFinished, got.IsFinished())
 			assert.Equal(t, tt.wantState, got.State)
 		})
 	}

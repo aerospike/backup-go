@@ -17,6 +17,9 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 
 ### Added
 
+- `ResponseBackupState.IsFinished` reports that a server backup job has finished on every node,
+  and `ResponseBackupState.Committed` that it committed. A node's `FAILED` is not final, so
+  `State` alone tells neither. (BKRS-651)
 - `RequestBackup.NoConfig` sends `no-config`, which stops the nodes from uploading their config
   file with the backup. (BKRS-494)
 - `RequestRestore.HydrateReplica` sends `hydrate-replica` with the restore command. Only the

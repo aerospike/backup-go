@@ -670,3 +670,92 @@ func TestMergeResponseBackupStates(t *testing.T) {
 		})
 	}
 }
+
+// TestResponseBackupState_IsFinishedCommitted drives the merged status of a job
+// through the node rows the server reports as the job ends.
+func TestResponseBackupState_IsFinishedCommitted(t *testing.T) {
+	t.Parallel()
+
+	complete := &ResponseBackupState{
+		JobID: testJobID, Namespace: testNamespace, State: BackupStateComplete,
+		FinishTime: testFinishTime, AchievedConsistency: ConsistencyStrict,
+	}
+
+	tests := []struct {
+		name          string
+		statuses      []*ResponseBackupState
+		wantFinished  bool
+		wantCommitted bool
+		wantState     BackupState
+	}{
+		{
+			name:          "complete on every node",
+			statuses:      []*ResponseBackupState{complete, complete},
+			wantFinished:  true,
+			wantCommitted: true,
+			wantState:     BackupStateComplete,
+		},
+		{
+			name: "committed around a node that stays failed",
+			statuses: []*ResponseBackupState{complete, {
+				JobID: testJobID, Namespace: testNamespace, State: BackupStateFailed,
+				FinishTime: testFinishTime, AchievedConsistency: ConsistencyStrict, ErrorReason: testErrorReason,
+			}},
+			wantFinished:  true,
+			wantCommitted: true,
+			wantState:     BackupStateFailed,
+		},
+		{
+			name: "failed node not torn down yet",
+			statuses: []*ResponseBackupState{complete, {
+				JobID: testJobID, Namespace: testNamespace, State: BackupStateFailed, ErrorReason: testErrorReason,
+			}},
+			wantCommitted: true,
+			wantState:     BackupStateFailed,
+		},
+		{
+			name: "stub not retired yet",
+			statuses: []*ResponseBackupState{complete, {
+				JobID: testJobID, Namespace: infoNoName, State: BackupStateFailed, ErrorReason: testErrorReason,
+			}},
+			wantCommitted: true,
+			wantState:     BackupStateFailed,
+		},
+		{
+			name: "aborted on every node",
+			statuses: []*ResponseBackupState{
+				{
+					JobID: testJobID, Namespace: testNamespace, State: BackupStateAborted,
+					FinishTime: testFinishTime, AbortOrigin: AbortOriginServer, ErrorReason: testErrorReason,
+				},
+				{
+					JobID: testJobID, Namespace: testNamespace, State: BackupStateAborted,
+					FinishTime: testFinishTime, AbortOrigin: AbortOriginServer,
+				},
+			},
+			wantFinished: true,
+			wantState:    BackupStateAborted,
+		},
+		{
+			name: "running",
+			statuses: []*ResponseBackupState{
+				{JobID: testJobID, Namespace: testNamespace, State: BackupStateBaseScanActive},
+				{JobID: testJobID, Namespace: testNamespace, State: BackupStateBaseScanDone},
+			},
+			wantState: BackupStateBaseScanActive,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := MergeResponseBackupStates(tt.statuses)
+
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantFinished, got.IsFinished(), "finished")
+			assert.Equal(t, tt.wantCommitted, got.Committed(), "committed")
+			assert.Equal(t, tt.wantState, got.State)
+		})
+	}
+}

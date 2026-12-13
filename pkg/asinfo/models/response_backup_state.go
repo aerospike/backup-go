@@ -74,7 +74,10 @@ const (
 	BackupStateFinalDraining        BackupState = "FINAL_DRAINING"
 	BackupStateCommitting           BackupState = "COMMITTING"
 	BackupStateComplete             BackupState = "COMPLETE"
-	BackupStateFailed               BackupState = "FAILED"
+	// BackupStateFailed is the state of a node that failed. It is not final: the
+	// node moves on to ABORTED when the principal aborts the job, or keeps
+	// FAILED while the job commits around it. See [ResponseBackupState.IsFinished].
+	BackupStateFailed BackupState = "FAILED"
 	// BackupStateAborting is reported once an abort has been accepted and the
 	// discard is still in progress.
 	BackupStateAborting BackupState = "ABORTING"
@@ -333,10 +336,12 @@ func (s *ResponseBackupState) parseFields(r InfoMap) {
 
 // ResolveBackupState returns the combined backup state across nodes.
 //
-// A job with FAILED, ABORTING or ABORTED on any node is unusable: it is
-// ABORTING while any node is not terminal yet, a state this package does not
-// know included, and once every node is terminal it is FAILED if any node
-// failed, and ABORTED otherwise. Otherwise a state this package does not know,
+// A job with FAILED, ABORTING or ABORTED on any node is ABORTING while any
+// node is not terminal yet, a state this package does not know included, and
+// once every node is terminal it is FAILED if any node failed, and ABORTED
+// otherwise. FAILED is a node's state, not the job's outcome: see
+// [ResponseBackupState.IsFinished] and [ResponseBackupState.Committed].
+// Otherwise a state this package does not know,
 // UNKNOWN included, makes the whole job UNKNOWN, and the earliest lifecycle
 // state among all nodes is returned otherwise, because the job as a whole is
 // only as far as its slowest node: it is COMPLETE only when every node is
@@ -377,8 +382,8 @@ func isBackupStateStopping(state BackupState) bool {
 	return state == BackupStateFailed || state == BackupStateAborting || state == BackupStateAborted
 }
 
-// isBackupStateTerminal reports whether state is terminal on its node:
-// COMPLETE, FAILED or ABORTED.
+// isBackupStateTerminal reports whether state is one a node stops progressing
+// in: COMPLETE, FAILED or ABORTED. FAILED is not final, see [BackupStateFailed].
 func isBackupStateTerminal(state BackupState) bool {
 	return state == BackupStateComplete || state == BackupStateFailed || state == BackupStateAborted
 }
@@ -459,6 +464,21 @@ func MergeResponseBackupStates(statuses []*ResponseBackupState) *ResponseBackupS
 	}
 
 	return merged
+}
+
+// IsFinished reports whether the job has finished on every node. The server
+// sets finish_time when the job leaves a node, whatever the node's final state,
+// and the merge leaves FinishTime zero while any node has not finished.
+func (s *ResponseBackupState) IsFinished() bool {
+	return !s.FinishTime.IsZero()
+}
+
+// Committed reports whether the job committed its backup. The server sets
+// achieved_consistency on a node once it adopts the commit, whatever the
+// node's own state, so a committed job may still have a FAILED or ABORTED
+// node whose share of the backup is not durable.
+func (s *ResponseBackupState) Committed() bool {
+	return s.AchievedConsistency != ""
 }
 
 // add merges the figures of a single node into s, see [MergeResponseBackupStates].

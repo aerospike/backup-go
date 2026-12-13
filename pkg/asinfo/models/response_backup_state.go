@@ -333,10 +333,10 @@ func (s *ResponseBackupState) parseFields(r InfoMap) {
 
 // ResolveBackupState returns the combined backup state across nodes.
 //
-// A job with FAILED, ABORTING or ABORTED on any node is ABORTING while any
-// node is not terminal yet, a state this package does not know included, and
-// once every node is terminal it is FAILED if any node failed, and ABORTED
-// otherwise. Otherwise a state this package does not know,
+// A job with FAILED, ABORTING or ABORTED on any node is unusable: it is
+// ABORTING while any node is not terminal yet, a state this package does not
+// know included, and once every node is terminal it is FAILED if any node
+// failed, and ABORTED otherwise. Otherwise a state this package does not know,
 // UNKNOWN included, makes the whole job UNKNOWN, and the earliest lifecycle
 // state among all nodes is returned otherwise, because the job as a whole is
 // only as far as its slowest node: it is COMPLETE only when every node is

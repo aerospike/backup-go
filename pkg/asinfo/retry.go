@@ -12,18 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package backup
+package asinfo
 
 import (
 	"errors"
-	"net/http"
 	"slices"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
-	"github.com/aerospike/backup-go/pkg/asinfo"
-	"google.golang.org/api/googleapi"
 )
 
 // nonRetryableClasses are the error classes of input the library rejects, which no attempt changes.
@@ -49,11 +45,11 @@ var permanentResultCodes = []atypes.ResultCode{
 	atypes.NOT_WHITELISTED,
 }
 
-// RetryableAerospike reports whether another attempt of a failed Aerospike
-// operation could come out differently, for use as
-// [models.RetryPolicy.ShouldRetry]. Only failures known to repeat are ruled
-// out: a needless retry costs time, while a skipped one fails the job.
-func RetryableAerospike(err error) bool {
+// Retryable reports whether another attempt of a failed Aerospike operation,
+// an info command or a record read or write, could come out differently, for
+// use as [models.RetryPolicy.ShouldRetry]. Only failures known to repeat are
+// ruled out: a needless retry costs time, while a skipped one fails the job.
+func Retryable(err error) bool {
 	if slices.ContainsFunc(nonRetryableClasses, func(class error) bool { return errors.Is(err, class) }) {
 		return false
 	}
@@ -91,46 +87,9 @@ func resultCodes(err error) []atypes.ResultCode {
 		}
 	}
 
-	if code, ok := asinfo.ResultCode(err); ok {
+	if code, ok := ResultCode(err); ok {
 		return []atypes.ResultCode{code}
 	}
 
 	return nil
-}
-
-// RetryableS3 reports whether another attempt of a failed S3 request could come
-// out differently, for use as the ShouldRetry of the policy passed to the S3
-// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
-// request targets is gone, though a new backup attempt starts another upload.
-func RetryableS3(err error) bool {
-	respErr, ok := errors.AsType[httpStatusError](err)
-
-	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
-}
-
-// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
-type httpStatusError interface {
-	error
-	HTTPStatusCode() int
-}
-
-// RetryableAzure reports whether another attempt of a failed Azure Blob
-// Storage request could come out differently, for use as the ShouldRetry of
-// a policy that retries such requests. Only 404 is ruled out: the container
-// or blob the request targets is gone.
-func RetryableAzure(err error) bool {
-	respErr, ok := errors.AsType[*azcore.ResponseError](err)
-
-	return !ok || respErr.StatusCode != http.StatusNotFound
-}
-
-// RetryableGCP reports whether another attempt of a failed Google Cloud
-// Storage request could come out differently, for use as the ShouldRetry of
-// a policy that retries such requests. Only 404 is ruled out: the bucket or
-// object the request targets is gone. It reads the answer of an HTTP storage
-// client; a failure of a gRPC one is always retried.
-func RetryableGCP(err error) bool {
-	apiErr, ok := errors.AsType[*googleapi.Error](err)
-
-	return !ok || apiErr.Code != http.StatusNotFound
 }

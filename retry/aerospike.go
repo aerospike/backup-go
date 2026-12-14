@@ -57,34 +57,28 @@ var permanentResultCodes = []atypes.ResultCode{
 // an info command or a record read or write, could come out differently, for
 // use as [models.RetryPolicy.ShouldRetry]. Only failures known to repeat are
 // ruled out: a needless retry costs time, while a skipped one fails the job.
+//
+// A joined error, such as the per-record errors of a batch write or the
+// per-node errors of an info command, is ruled out when any failure in it is
+// known to repeat: the operation needs all of them to pass.
 func Aerospike(err error) bool {
 	if slices.ContainsFunc(nonRetryableClasses, func(class error) bool { return errors.Is(err, class) }) {
 		return false
 	}
 
-	codes := resultCodes(err)
-
-	return len(codes) == 0 || slices.ContainsFunc(codes, func(code atypes.ResultCode) bool {
-		return !slices.Contains(permanentResultCodes, code)
-	})
+	return !permanent(err)
 }
 
-// resultCodes returns the Aerospike result code of each failure err joins,
-// wherever in its chain the join is.
-func resultCodes(err error) []atypes.ResultCode {
+// permanent reports whether err, or any failure it joins wherever in its chain
+// the join is, carries a permanent result code. Each failure is judged by the
+// one code [asinfo.ResultCode] reads from it.
+func permanent(err error) bool {
 	for e := err; e != nil; {
 		//nolint:errorlint // Unwraps by hand to find a join, which errors.As walks past.
 		switch u := e.(type) {
 		case interface{ Unwrap() []error }:
-			joined := u.Unwrap()
-			codes := make([]atypes.ResultCode, 0, len(joined))
-
-			for _, failure := range joined {
-				codes = append(codes, resultCodes(failure)...)
-			}
-
-			if len(codes) > 0 {
-				return codes
+			if slices.ContainsFunc(u.Unwrap(), permanent) {
+				return true
 			}
 
 			e = nil
@@ -95,9 +89,7 @@ func resultCodes(err error) []atypes.ResultCode {
 		}
 	}
 
-	if code, ok := asinfo.ResultCode(err); ok {
-		return []atypes.ResultCode{code}
-	}
+	code, ok := asinfo.ResultCode(err)
 
-	return nil
+	return ok && slices.Contains(permanentResultCodes, code)
 }

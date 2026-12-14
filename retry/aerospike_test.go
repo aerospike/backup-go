@@ -74,19 +74,32 @@ func TestAerospike(t *testing.T) {
 			err:  fmt.Errorf("failed after 1 attempt(s): %w: %w", models.ErrNotRetryable, errors.New("NoSuchUpload")),
 			want: true,
 		},
-		"a batch with one passing failure among permanent ones is retried": {
-			err:  errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.TIMEOUT)),
+		"a batch whose records all fail with passing failures is retried": {
+			err:  errors.Join(asError(atypes.TIMEOUT), asError(atypes.DEVICE_OVERLOAD)),
 			want: true,
 		},
-		"a batch with one passing failure is retried when its error is wrapped": {
+		"an info command some nodes do not know the job of and one times out on is retried": {
+			err: errors.Join(fmt.Errorf("node A: %w", errclass.ErrNotFound),
+				fmt.Errorf("node B: %w", asError(atypes.TIMEOUT))),
+			want: true,
+		},
+		"a batch with one permanent failure among passing ones is not retried": {
+			err:  errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.TIMEOUT)),
+			want: false,
+		},
+		"a batch with one permanent failure is not retried when its error is wrapped": {
 			err: fmt.Errorf("failed after 4 attempt(s): %w",
 				errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.TIMEOUT))),
-			want: true,
+			want: false,
 		},
-		"a batch with one passing failure is retried whatever the order": {
+		"a batch with one permanent failure is not retried whatever the order": {
 			err: fmt.Errorf("failed after 4 attempt(s): %w",
 				errors.Join(asError(atypes.TIMEOUT), asError(atypes.RECORD_TOO_BIG))),
-			want: true,
+			want: false,
+		},
+		"a permanent failure joined with one without a result code is not retried": {
+			err:  errors.Join(errors.New("connection reset by peer"), asFailure(atypes.PARAMETER_ERROR)),
+			want: false,
 		},
 		"a batch whose records all fail permanently is not retried when its error is wrapped": {
 			err: fmt.Errorf("%w: failed to write batch: %w", errclass.ErrAerospike,

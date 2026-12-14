@@ -52,6 +52,10 @@ type RetryPolicy struct {
 	// returns false, Do stops and returns an error wrapping both err and
 	// [ErrNotRetryable]. If nil, every error is retried. It must be safe for
 	// concurrent use.
+	//
+	// The retry package has ready-made predicates: retry.Aerospike for
+	// Aerospike operations, and retry.S3, retry.Azure and retry.GCP for
+	// requests to a cloud storage.
 	ShouldRetry func(err error) bool `json:"-" yaml:"-"`
 }
 

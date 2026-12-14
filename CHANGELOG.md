@@ -139,9 +139,9 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   the new `models.ErrNotRetryable`. If `ShouldRetry` is nil, every error is retried as before.
   `asinfo.ResultCode` returns the Aerospike result code an error carries, so a predicate can
   match codes such as `PARAMETER_ERROR` instead of messages. (BKRS-572)
-- `backup.RetryableAerospike` and `backup.RetryableS3` are ready-made `ShouldRetry` predicates
-  that stop retrying only failures known to repeat, such as `RECORD_TOO_BIG` or an S3 404.
-  (BKRS-572)
+- `backup.RetryableAerospike`, `backup.RetryableS3`, `backup.RetryableAzure` and
+  `backup.RetryableGCP` are ready-made `ShouldRetry` predicates that stop retrying only failures
+  known to repeat, such as `RECORD_TOO_BIG` or a storage answer of 404. (BKRS-572)
 
 ### Changed
 

@@ -19,9 +19,11 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/pkg/asinfo"
+	"google.golang.org/api/googleapi"
 )
 
 // nonRetryableClasses are the error classes of input the library rejects, which no attempt changes.
@@ -32,13 +34,16 @@ var nonRetryableClasses = []error{
 }
 
 // permanentResultCodes are the Aerospike result codes of a request or a record
-// the cluster refuses the same way on every attempt.
+// the cluster refuses the same way on every attempt. UNSUPPORTED_FEATURE is
+// left out: nodes of a cluster under upgrade may answer it differently.
 var permanentResultCodes = []atypes.ResultCode{
 	atypes.PARAMETER_ERROR, // covers a malformed info payload and an unknown info command
 	atypes.BIN_TYPE_ERROR,
 	atypes.RECORD_TOO_BIG,
 	atypes.KEY_MISMATCH,
 	atypes.BIN_NAME_TOO_LONG,
+	atypes.ALWAYS_FORBIDDEN,
+	atypes.ENTERPRISE_ONLY,
 	atypes.NOT_AUTHENTICATED,
 	atypes.ROLE_VIOLATION,
 	atypes.NOT_WHITELISTED,
@@ -60,17 +65,30 @@ func RetryableAerospike(err error) bool {
 	})
 }
 
-// resultCodes returns the Aerospike result code of each failure err joins.
+// resultCodes returns the Aerospike result code of each failure err joins,
+// wherever in its chain the join is.
 func resultCodes(err error) []atypes.ResultCode {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		errs := joined.Unwrap()
-		codes := make([]atypes.ResultCode, 0, len(errs))
+	for e := err; e != nil; {
+		//nolint:errorlint // Unwraps by hand to find a join, which errors.As walks past.
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			joined := u.Unwrap()
+			codes := make([]atypes.ResultCode, 0, len(joined))
 
-		for _, e := range errs {
-			codes = append(codes, resultCodes(e)...)
+			for _, failure := range joined {
+				codes = append(codes, resultCodes(failure)...)
+			}
+
+			if len(codes) > 0 {
+				return codes
+			}
+
+			e = nil
+		case interface{ Unwrap() error }:
+			e = u.Unwrap()
+		default:
+			e = nil
 		}
-
-		return codes
 	}
 
 	if code, ok := asinfo.ResultCode(err); ok {
@@ -94,4 +112,24 @@ func RetryableS3(err error) bool {
 type httpStatusError interface {
 	error
 	HTTPStatusCode() int
+}
+
+// RetryableAzure reports whether another attempt of a failed Azure Blob
+// Storage request could come out differently, for use as the ShouldRetry of
+// the policy passed to the Azure reader and writer. Only 404 is ruled out: the
+// container or blob the request targets is gone.
+func RetryableAzure(err error) bool {
+	respErr, ok := errors.AsType[*azcore.ResponseError](err)
+
+	return !ok || respErr.StatusCode != http.StatusNotFound
+}
+
+// RetryableGCP reports whether another attempt of a failed Google Cloud
+// Storage request could come out differently, for use as the ShouldRetry of
+// the policy passed to the GCP reader and writer. Only 404 is ruled out: the
+// bucket or object the request targets is gone.
+func RetryableGCP(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+
+	return !ok || apiErr.Code != http.StatusNotFound
 }

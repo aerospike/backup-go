@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"testing"
 
+	"cloud.google.com/go/storage"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	a "github.com/aerospike/aerospike-client-go/v8"
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/models"
@@ -28,6 +30,7 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/googleapi"
 )
 
 // asFailure builds a failure shaped the way the library reports one from the
@@ -96,6 +99,34 @@ func TestRetryableAerospike(t *testing.T) {
 		},
 		"a batch with one passing failure among permanent ones is retried": {
 			err:  errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.TIMEOUT)),
+			want: true,
+		},
+		"a batch with one passing failure is retried when its error is wrapped": {
+			err: fmt.Errorf("failed after 4 attempt(s): %w",
+				errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.TIMEOUT))),
+			want: true,
+		},
+		"a batch with one passing failure is retried whatever the order": {
+			err: fmt.Errorf("failed after 4 attempt(s): %w",
+				errors.Join(asError(atypes.TIMEOUT), asError(atypes.RECORD_TOO_BIG))),
+			want: true,
+		},
+		"a batch whose records all fail permanently is not retried when its error is wrapped": {
+			err: fmt.Errorf("%w: failed to write batch: %w", ErrAerospike,
+				fmt.Errorf("failed after 1 attempt(s): %w",
+					errors.Join(asError(atypes.RECORD_TOO_BIG), asError(atypes.KEY_MISMATCH)))),
+			want: false,
+		},
+		"an operation the configuration forbids is not retried": {
+			err:  asFailure(atypes.ALWAYS_FORBIDDEN),
+			want: false,
+		},
+		"an Enterprise feature on a server without it is not retried": {
+			err:  asFailure(atypes.ENTERPRISE_ONLY),
+			want: false,
+		},
+		"a feature the answering node does not support is retried": {
+			err:  asFailure(atypes.UNSUPPORTED_FEATURE),
 			want: true,
 		},
 		"a malformed request is not retried": {
@@ -169,6 +200,81 @@ func TestRetryableS3(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tt.want, RetryableS3(tt.err))
+		})
+	}
+}
+
+func TestRetryableAzure(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		err  error
+		want bool
+	}{
+		"a dropped connection is retried": {
+			err:  errors.New("read tcp: connection reset by peer"),
+			want: true,
+		},
+		"a refusal that may lift once credentials or permissions settle is retried": {
+			err:  &azcore.ResponseError{StatusCode: http.StatusForbidden, ErrorCode: "AuthorizationFailure"},
+			want: true,
+		},
+		"a busy server is retried": {
+			err:  &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "ServerBusy"},
+			want: true,
+		},
+		"a block sent to a deleted container is not retried": {
+			err: fmt.Errorf("failed to stage block: %w",
+				&azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: "ContainerNotFound"}),
+			want: false,
+		},
+		"a read of a deleted blob is not retried": {
+			err:  &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: "BlobNotFound"},
+			want: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, RetryableAzure(tt.err))
+		})
+	}
+}
+
+func TestRetryableGCP(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		err  error
+		want bool
+	}{
+		"a dropped connection is retried": {
+			err:  errors.New("read tcp: connection reset by peer"),
+			want: true,
+		},
+		"a refusal that may lift once credentials or permissions settle is retried": {
+			err:  &googleapi.Error{Code: http.StatusForbidden},
+			want: true,
+		},
+		"a request over the rate limit is retried": {
+			err:  &googleapi.Error{Code: http.StatusTooManyRequests},
+			want: true,
+		},
+		"an upload to a deleted bucket is not retried": {
+			err:  fmt.Errorf("failed to write: %w", &googleapi.Error{Code: http.StatusNotFound}),
+			want: false,
+		},
+		"a read of a deleted object, as the storage client reports it, is not retried": {
+			err:  fmt.Errorf("%w: %w", storage.ErrObjectNotExist, &googleapi.Error{Code: http.StatusNotFound}),
+			want: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, RetryableGCP(tt.err))
 		})
 	}
 }

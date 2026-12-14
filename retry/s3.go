@@ -12,21 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package blob
+package retry
 
 import (
 	"errors"
 	"net/http"
-
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 )
 
-// Retryable reports whether another attempt of a failed Azure Blob Storage
-// request could come out differently, for use as the ShouldRetry of a policy
-// that retries such requests. Only 404 is ruled out: the container or blob the
-// request targets is gone.
-func Retryable(err error) bool {
-	respErr, ok := errors.AsType[*azcore.ResponseError](err)
+// S3 reports whether another attempt of a failed S3 request could come
+// out differently, for use as the ShouldRetry of the policy passed to the S3
+// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
+// request targets is gone, though a new backup attempt starts another upload.
+func S3(err error) bool {
+	respErr, ok := errors.AsType[httpStatusError](err)
 
-	return !ok || respErr.StatusCode != http.StatusNotFound
+	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
+}
+
+// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
+type httpStatusError interface {
+	error
+	HTTPStatusCode() int
 }

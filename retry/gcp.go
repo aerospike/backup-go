@@ -12,25 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s3
+package retry
 
 import (
 	"errors"
 	"net/http"
+
+	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
 )
 
-// Retryable reports whether another attempt of a failed S3 request could come
-// out differently, for use as the ShouldRetry of the policy passed to the
-// reader and writer. Only 404 is ruled out: the multipart upload or bucket the
-// request targets is gone, though a new backup attempt starts another upload.
-func Retryable(err error) bool {
-	respErr, ok := errors.AsType[httpStatusError](err)
+// GCP reports whether another attempt of a failed Google Cloud Storage
+// request could come out differently, for use as the ShouldRetry of a policy
+// that retries such requests. Only a missing bucket or object is ruled out: an
+// answer of 404, or the errors the storage client reports one with.
+func GCP(err error) bool {
+	if errors.Is(err, storage.ErrBucketNotExist) || errors.Is(err, storage.ErrObjectNotExist) {
+		return false
+	}
 
-	return !ok || respErr.HTTPStatusCode() != http.StatusNotFound
-}
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
 
-// httpStatusError is the HTTP response the AWS SDK reports a failed request with.
-type httpStatusError interface {
-	error
-	HTTPStatusCode() int
+	return !ok || apiErr.Code != http.StatusNotFound
 }

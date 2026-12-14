@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s3
+package retry
 
 import (
 	"errors"
@@ -44,7 +44,7 @@ func s3Failure(status int, code string) error {
 // errNoSuchUpload is how S3 answers a part uploaded to a multipart upload that was aborted.
 var errNoSuchUpload = s3Failure(http.StatusNotFound, "NoSuchUpload")
 
-func TestRetryable(t *testing.T) {
+func TestS3(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -76,7 +76,7 @@ func TestRetryable(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, Retryable(tt.err))
+			require.Equal(t, tt.want, S3(tt.err))
 		})
 	}
 }

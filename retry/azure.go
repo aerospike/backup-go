@@ -12,26 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package storage
+package retry
 
 import (
 	"errors"
 	"net/http"
 
-	"cloud.google.com/go/storage"
-	"google.golang.org/api/googleapi"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 )
 
-// Retryable reports whether another attempt of a failed Google Cloud Storage
+// Azure reports whether another attempt of a failed Azure Blob Storage
 // request could come out differently, for use as the ShouldRetry of a policy
-// that retries such requests. Only a missing bucket or object is ruled out: an
-// answer of 404, or the errors the storage client reports one with.
-func Retryable(err error) bool {
-	if errors.Is(err, storage.ErrBucketNotExist) || errors.Is(err, storage.ErrObjectNotExist) {
-		return false
-	}
+// that retries such requests. Only 404 is ruled out: the container or blob the
+// request targets is gone.
+func Azure(err error) bool {
+	respErr, ok := errors.AsType[*azcore.ResponseError](err)
 
-	apiErr, ok := errors.AsType[*googleapi.Error](err)
-
-	return !ok || apiErr.Code != http.StatusNotFound
+	return !ok || respErr.StatusCode != http.StatusNotFound
 }

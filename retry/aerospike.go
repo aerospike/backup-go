@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package asinfo
+package retry
 
 import (
 	"errors"
@@ -20,6 +20,7 @@ import (
 
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/pkg/asinfo"
 )
 
 // nonRetryableClasses are the error classes of input the library rejects, which no attempt changes.
@@ -45,11 +46,11 @@ var permanentResultCodes = []atypes.ResultCode{
 	atypes.NOT_WHITELISTED,
 }
 
-// Retryable reports whether another attempt of a failed Aerospike operation,
+// Aerospike reports whether another attempt of a failed Aerospike operation,
 // an info command or a record read or write, could come out differently, for
 // use as [models.RetryPolicy.ShouldRetry]. Only failures known to repeat are
 // ruled out: a needless retry costs time, while a skipped one fails the job.
-func Retryable(err error) bool {
+func Aerospike(err error) bool {
 	if slices.ContainsFunc(nonRetryableClasses, func(class error) bool { return errors.Is(err, class) }) {
 		return false
 	}
@@ -87,7 +88,7 @@ func resultCodes(err error) []atypes.ResultCode {
 		}
 	}
 
-	if code, ok := ResultCode(err); ok {
+	if code, ok := asinfo.ResultCode(err); ok {
 		return []atypes.ResultCode{code}
 	}
 

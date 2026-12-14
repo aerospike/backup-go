@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package asinfo
+package retry
 
 import (
 	"errors"
@@ -23,6 +23,7 @@ import (
 	atypes "github.com/aerospike/aerospike-client-go/v8/types"
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
+	"github.com/aerospike/backup-go/pkg/asinfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func asError(code atypes.ResultCode) error {
 	return &a.AerospikeError{ResultCode: code}
 }
 
-func TestRetryable(t *testing.T) {
+func TestAerospike(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -54,7 +55,7 @@ func TestRetryable(t *testing.T) {
 			want: true,
 		},
 		"a cluster without a reachable node is retried": {
-			err:  fmt.Errorf("wrapped: %w", ErrNoNode),
+			err:  fmt.Errorf("wrapped: %w", asinfo.ErrNoNode),
 			want: true,
 		},
 		"a refusal the server also gives while the cluster settles is retried": {
@@ -142,7 +143,7 @@ func TestRetryable(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, Retryable(tt.err))
+			require.Equal(t, tt.want, Aerospike(tt.err))
 		})
 	}
 }

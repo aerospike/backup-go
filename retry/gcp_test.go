@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package storage
+package retry
 
 import (
 	"errors"
@@ -25,7 +25,7 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-func TestRetryable(t *testing.T) {
+func TestGCP(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -61,7 +61,7 @@ func TestRetryable(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, Retryable(tt.err))
+			require.Equal(t, tt.want, GCP(tt.err))
 		})
 	}
 }

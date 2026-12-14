@@ -35,7 +35,7 @@ var nonRetryableClasses = []error{
 
 // permanentResultCodes are the Aerospike result codes of a request or a record
 // the cluster refuses the same way on every attempt. UNSUPPORTED_FEATURE is
-// left out: nodes of a cluster under upgrade may answer it differently.
+// left out until it is known to repeat on a cluster under upgrade.
 var permanentResultCodes = []atypes.ResultCode{
 	atypes.PARAMETER_ERROR, // covers a malformed info payload and an unknown info command
 	atypes.BIN_TYPE_ERROR,
@@ -116,8 +116,8 @@ type httpStatusError interface {
 
 // RetryableAzure reports whether another attempt of a failed Azure Blob
 // Storage request could come out differently, for use as the ShouldRetry of
-// the policy passed to the Azure reader and writer. Only 404 is ruled out: the
-// container or blob the request targets is gone.
+// a policy that retries such requests. Only 404 is ruled out: the container
+// or blob the request targets is gone.
 func RetryableAzure(err error) bool {
 	respErr, ok := errors.AsType[*azcore.ResponseError](err)
 
@@ -126,8 +126,9 @@ func RetryableAzure(err error) bool {
 
 // RetryableGCP reports whether another attempt of a failed Google Cloud
 // Storage request could come out differently, for use as the ShouldRetry of
-// the policy passed to the GCP reader and writer. Only 404 is ruled out: the
-// bucket or object the request targets is gone.
+// a policy that retries such requests. Only 404 is ruled out: the bucket or
+// object the request targets is gone. It reads the answer of an HTTP storage
+// client; a failure of a gRPC one is always retried.
 func RetryableGCP(err error) bool {
 	apiErr, ok := errors.AsType[*googleapi.Error](err)
 

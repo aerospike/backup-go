@@ -28,12 +28,12 @@ jobs:
       BUNDLE_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
       - name: Login to JFrog
-        uses: step-security/setup-jfrog-cli@9d5fe0e81fc593a6c0c39bf83ad9a7b45587eed0 # v5.3.1
+        uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
         env:
           JF_URL: ${{ vars.JF_ARTIFACTORY_URL }}
           JF_PROJECT: ${{ vars.JF_PROJECT }}
@@ -43,7 +43,7 @@ jobs:
 
       - name: Promote release bundle to PROD
         id: promote
-        uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+        uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
         with:
           bundle-name: ${{ env.BUNDLE_NAME }}
           version: ${{ env.BUNDLE_VERSION }}

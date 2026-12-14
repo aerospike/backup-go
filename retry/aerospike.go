@@ -12,6 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package retry holds ready-made predicates for
+// [github.com/aerospike/backup-go/models.RetryPolicy.ShouldRetry], one per
+// kind of failure: [Aerospike] for operations on a cluster, and [S3], [Azure]
+// and [GCP] for requests to a cloud storage.
+//
+// Each rules out only failures known to repeat, as a needless retry costs
+// time, while a skipped one fails the job.
 package retry
 
 import (

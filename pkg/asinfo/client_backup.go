@@ -90,6 +90,14 @@ func (ic *Client) sendStartBackup(node infoGetter, cmd, statusCmd string, attemp
 }
 
 // AbortBackup aborts the backup job identified by backupID on the server.
+//
+// The server answers the same whether the job is running, has ended or was
+// never started, so a nil error does not tell that a job was stopped: read
+// [Client.GetBackupStatus], which fails with [ErrNotFound] for a job that was
+// never started and reports an ended job as it ended. The server remembers an
+// abort of a job it does not know and refuses a later start with that job id,
+// so aborting the job id of a start whose outcome is unknown, see
+// [ErrOutcomeUnknown], keeps that start from running if it arrives late.
 func (ic *Client) AbortBackup(ctx context.Context, backupID string) error {
 	cmd, err := ic.cmds.backupAbort(backupID)
 	if err != nil {
@@ -106,6 +114,14 @@ func (ic *Client) AbortBackup(ctx context.Context, backupID string) error {
 }
 
 // AbortRestore aborts the restore job identified by backupID and namespace on the server.
+//
+// As with [Client.AbortBackup], the server answers the same whether the job is
+// running, has ended or was never started: read [Client.GetRestoreStatus],
+// which fails with [ErrNotFound] for a job that was never started. Unlike a
+// backup abort, the server does not remember an abort of a restore it does not
+// know: a start with that job id that arrives later still runs. So aborting
+// the job id of a start whose outcome is unknown does not keep a late start
+// from running; read the status again to find such a job.
 func (ic *Client) AbortRestore(ctx context.Context, namespace, backupID string) error {
 	cmd, err := ic.cmds.restoreAbort(namespace, backupID)
 	if err != nil {

@@ -52,3 +52,17 @@ var (
 	headerTypeString = []byte{'S'}
 	headerTypeBytes  = []byte{'B'}
 )
+
+// language specific blob bins, the content is kept as it is
+var (
+	binJavaTypePrefix          = []byte("- J ")
+	binJavaTypeCompactPrefix   = []byte("- J! ")
+	binCSharpTypePrefix        = []byte("- C ")
+	binCSharpTypeCompactPrefix = []byte("- C! ")
+	binPythonTypePrefix        = []byte("- P ")
+	binPythonTypeCompactPrefix = []byte("- P! ")
+	binRubyTypePrefix          = []byte("- R ")
+	binRubyTypeCompactPrefix   = []byte("- R! ")
+	binErlangTypePrefix        = []byte("- E ")
+	binErlangTypeCompactPrefix = []byte("- E! ")
+)

@@ -236,9 +236,35 @@ func writeRawBlobBin(cdt *a.RawBlobValue, name string, compact bool, w *bytes.Bu
 		return writeRawMapBin(cdt, name, compact, w)
 	case particleType.LIST:
 		return writeRawListBin(cdt, name, compact, w)
+	case particleType.JBLOB:
+		return writeLanguageBlobBin(cdt, name, compact, binJavaTypePrefix, binJavaTypeCompactPrefix, w)
+	case particleType.CSHARP_BLOB:
+		return writeLanguageBlobBin(cdt, name, compact, binCSharpTypePrefix, binCSharpTypeCompactPrefix, w)
+	case particleType.PYTHON_BLOB:
+		return writeLanguageBlobBin(cdt, name, compact, binPythonTypePrefix, binPythonTypeCompactPrefix, w)
+	case particleType.RUBY_BLOB:
+		return writeLanguageBlobBin(cdt, name, compact, binRubyTypePrefix, binRubyTypeCompactPrefix, w)
+	case particleType.ERLANG_BLOB:
+		return writeLanguageBlobBin(cdt, name, compact, binErlangTypePrefix, binErlangTypeCompactPrefix, w)
 	default:
 		return 0, fmt.Errorf("invalid raw blob bin particle type: %v", cdt.ParticleType)
 	}
+}
+
+func writeLanguageBlobBin(
+	cdt *a.RawBlobValue, name string, compact bool, prefix, compactPrefix []byte, w *bytes.Buffer,
+) (int, error) {
+	var numBuf [20]byte
+
+	if compact {
+		valueLen := strconv.AppendInt(numBuf[:0], int64(len(cdt.Data)), 10)
+
+		return writeEscapedNameLenValueLine(w, compactPrefix, name, valueLen, cdt.Data)
+	}
+
+	valueLen := strconv.AppendInt(numBuf[:0], int64(base64.StdEncoding.EncodedLen(len(cdt.Data))), 10)
+
+	return writeEscapedNameLenBase64Line(w, prefix, name, valueLen, cdt.Data)
 }
 
 func writeRawMapBin(cdt *a.RawBlobValue, name string, compact bool, w *bytes.Buffer) (int, error) {

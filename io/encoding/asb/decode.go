@@ -810,6 +810,15 @@ var bytesBinTypes = map[byte]struct{}{
 	binTypeBytesList:   {},
 }
 
+// language specific blobs: the content is not interpreted, but the particle type must be kept on restore.
+var languageBlobParticleTypes = map[byte]int{
+	binTypeBytesJava:   particleType.JBLOB,
+	binTypeBytesCSharp: particleType.CSHARP_BLOB,
+	binTypeBytesPython: particleType.PYTHON_BLOB,
+	binTypeBytesRuby:   particleType.RUBY_BLOB,
+	binTypeBytesErlang: particleType.ERLANG_BLOB,
+}
+
 // these are types that are stored as msgPack encoded bytes
 var isMsgPackBytes = map[byte]struct{}{
 	binTypeBytesHLL:  {},
@@ -955,6 +964,10 @@ func fetchBinValue(r *Decoder, binType byte, base64Encoded bool) (any, error) {
 
 	if err != nil {
 		return nil, err
+	}
+
+	if ptype, ok := languageBlobParticleTypes[binType]; ok {
+		return a.NewRawBlobValue(ptype, val), nil
 	}
 
 	if _, ok := isMsgPackBytes[binType]; !ok {

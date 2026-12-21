@@ -856,7 +856,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"java-bin": []byte{0, 1, 2, '\n'},
+				"java-bin": a.NewRawBlobValue(particleType.JBLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},
@@ -870,7 +870,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"java-bin": []byte{0, 1, 2, '\n'},
+				"java-bin": a.NewRawBlobValue(particleType.JBLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},
@@ -884,7 +884,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"c#-bin": []byte{0, 1, 2, '\n'},
+				"c#-bin": a.NewRawBlobValue(particleType.CSHARP_BLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},
@@ -898,7 +898,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"python-bin": []byte{0, 1, 2, '\n'},
+				"python-bin": a.NewRawBlobValue(particleType.PYTHON_BLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},
@@ -912,7 +912,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"ruby-bin": []byte{0, 1, 2, '\n'},
+				"ruby-bin": a.NewRawBlobValue(particleType.RUBY_BLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},
@@ -940,7 +940,7 @@ func TestASBReader_readBin(t *testing.T) {
 				),
 			},
 			want: map[string]any{
-				"erlang-bin": []byte{0, 1, 2, '\n'},
+				"erlang-bin": a.NewRawBlobValue(particleType.ERLANG_BLOB, []byte{0, 1, 2, '\n'}),
 			},
 			wantErr: false,
 		},

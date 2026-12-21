@@ -357,9 +357,29 @@ func (e *Encoder) appendRawBlobBin(
 		}
 
 		return appendBase64Bin(dst, binListTypePrefix, name, value.Data, number), nil
+	case particleType.JBLOB:
+		return appendLanguageBlobBin(dst, binJavaTypePrefix, binJavaTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
+	case particleType.CSHARP_BLOB:
+		return appendLanguageBlobBin(dst, binCSharpTypePrefix, binCSharpTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
+	case particleType.PYTHON_BLOB:
+		return appendLanguageBlobBin(dst, binPythonTypePrefix, binPythonTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
+	case particleType.RUBY_BLOB:
+		return appendLanguageBlobBin(dst, binRubyTypePrefix, binRubyTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
+	case particleType.ERLANG_BLOB:
+		return appendLanguageBlobBin(dst, binErlangTypePrefix, binErlangTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
 	default:
 		return dst, fmt.Errorf("%w: invalid raw blob bin particle type: %v", errclass.ErrUnsupported, value.ParticleType)
 	}
+}
+
+func appendLanguageBlobBin(
+	dst, prefix, compactPrefix []byte, name string, data []byte, compact bool, number *[32]byte,
+) []byte {
+	if compact {
+		return appendRawBin(dst, compactPrefix, name, data, number)
+	}
+
+	return appendBase64Bin(dst, prefix, name, data, number)
 }
 
 func appendBinName(dst, prefix []byte, name string, suffix byte) []byte {

@@ -63,13 +63,13 @@ func roundTripCases() []roundTripCase {
 		},
 		// serialized Java object header: the particle type must survive a backup and restore
 		"java_blob_bin": &a.RawBlobValue{
-			ParticleType: particleType.JBLOB,
+			ParticleType: particleTypeJavaBlob,
 			Data:         []byte{0xAC, 0xED, 0x00, 0x05, 0x74, 0x00, 0x02, 'h', 'i'},
 		},
-		"csharp_blob_bin": &a.RawBlobValue{ParticleType: particleType.CSHARP_BLOB, Data: []byte("csharp-bytes")},
-		"python_blob_bin": &a.RawBlobValue{ParticleType: particleType.PYTHON_BLOB, Data: []byte("python-bytes")},
-		"ruby_blob_bin":   &a.RawBlobValue{ParticleType: particleType.RUBY_BLOB, Data: []byte("ruby-bytes")},
-		"erlang_blob_bin": &a.RawBlobValue{ParticleType: particleType.ERLANG_BLOB, Data: []byte("erlang-bytes")},
+		"csharp_blob_bin": &a.RawBlobValue{ParticleType: particleTypeCSharpBlob, Data: []byte("csharp-bytes")},
+		"python_blob_bin": &a.RawBlobValue{ParticleType: particleTypePythonBlob, Data: []byte("python-bytes")},
+		"ruby_blob_bin":   &a.RawBlobValue{ParticleType: particleTypeRubyBlob, Data: []byte("ruby-bytes")},
+		"erlang_blob_bin": &a.RawBlobValue{ParticleType: particleTypeErlangBlob, Data: []byte("erlang-bytes")},
 	}
 
 	manyInts := a.BinMap{}

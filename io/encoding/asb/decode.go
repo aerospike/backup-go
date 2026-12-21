@@ -812,11 +812,11 @@ var bytesBinTypes = map[byte]struct{}{
 
 // language specific blobs: the content is not interpreted, but the particle type must be kept on restore.
 var languageBlobParticleTypes = map[byte]int{
-	binTypeBytesJava:   particleType.JBLOB,
-	binTypeBytesCSharp: particleType.CSHARP_BLOB,
-	binTypeBytesPython: particleType.PYTHON_BLOB,
-	binTypeBytesRuby:   particleType.RUBY_BLOB,
-	binTypeBytesErlang: particleType.ERLANG_BLOB,
+	binTypeBytesJava:   particleTypeJavaBlob,
+	binTypeBytesCSharp: particleTypeCSharpBlob,
+	binTypeBytesPython: particleTypePythonBlob,
+	binTypeBytesRuby:   particleTypeRubyBlob,
+	binTypeBytesErlang: particleTypeErlangBlob,
 }
 
 // these are types that are stored as msgPack encoded bytes

@@ -66,3 +66,13 @@ var (
 	binErlangTypePrefix        = []byte("- E ")
 	binErlangTypeCompactPrefix = []byte("- E! ")
 )
+
+// Particle types of the language specific blobs. The client versions before the one that returns them with RawCDT
+// do not define them. TODO: use the aerospike-client-go constants once the minimum client version has them.
+const (
+	particleTypeJavaBlob   = 7
+	particleTypeCSharpBlob = 8
+	particleTypePythonBlob = 9
+	particleTypeRubyBlob   = 10
+	particleTypeErlangBlob = 12
+)

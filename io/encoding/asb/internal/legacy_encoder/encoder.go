@@ -236,15 +236,15 @@ func writeRawBlobBin(cdt *a.RawBlobValue, name string, compact bool, w *bytes.Bu
 		return writeRawMapBin(cdt, name, compact, w)
 	case particleType.LIST:
 		return writeRawListBin(cdt, name, compact, w)
-	case particleType.JBLOB:
+	case particleTypeJavaBlob:
 		return writeLanguageBlobBin(cdt, name, compact, binJavaTypePrefix, binJavaTypeCompactPrefix, w)
-	case particleType.CSHARP_BLOB:
+	case particleTypeCSharpBlob:
 		return writeLanguageBlobBin(cdt, name, compact, binCSharpTypePrefix, binCSharpTypeCompactPrefix, w)
-	case particleType.PYTHON_BLOB:
+	case particleTypePythonBlob:
 		return writeLanguageBlobBin(cdt, name, compact, binPythonTypePrefix, binPythonTypeCompactPrefix, w)
-	case particleType.RUBY_BLOB:
+	case particleTypeRubyBlob:
 		return writeLanguageBlobBin(cdt, name, compact, binRubyTypePrefix, binRubyTypeCompactPrefix, w)
-	case particleType.ERLANG_BLOB:
+	case particleTypeErlangBlob:
 		return writeLanguageBlobBin(cdt, name, compact, binErlangTypePrefix, binErlangTypeCompactPrefix, w)
 	default:
 		return 0, fmt.Errorf("invalid raw blob bin particle type: %v", cdt.ParticleType)

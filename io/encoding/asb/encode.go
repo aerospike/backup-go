@@ -357,15 +357,15 @@ func (e *Encoder) appendRawBlobBin(
 		}
 
 		return appendBase64Bin(dst, binListTypePrefix, name, value.Data, number), nil
-	case particleType.JBLOB:
+	case particleTypeJavaBlob:
 		return appendLanguageBlobBin(dst, binJavaTypePrefix, binJavaTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
-	case particleType.CSHARP_BLOB:
+	case particleTypeCSharpBlob:
 		return appendLanguageBlobBin(dst, binCSharpTypePrefix, binCSharpTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
-	case particleType.PYTHON_BLOB:
+	case particleTypePythonBlob:
 		return appendLanguageBlobBin(dst, binPythonTypePrefix, binPythonTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
-	case particleType.RUBY_BLOB:
+	case particleTypeRubyBlob:
 		return appendLanguageBlobBin(dst, binRubyTypePrefix, binRubyTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
-	case particleType.ERLANG_BLOB:
+	case particleTypeErlangBlob:
 		return appendLanguageBlobBin(dst, binErlangTypePrefix, binErlangTypeCompactPrefix, name, value.Data, e.config.Compact, number), nil
 	default:
 		return dst, fmt.Errorf("%w: invalid raw blob bin particle type: %v", errclass.ErrUnsupported, value.ParticleType)

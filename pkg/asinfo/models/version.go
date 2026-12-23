@@ -38,8 +38,8 @@ var (
 
 	// AerospikeVersionSupportsIntegratedBackup TODO: change this, after server release.
 	AerospikeVersionSupportsIntegratedBackup = AerospikeVersion{8, 1, 0}
-	// AerospikeVersionSupportsVectorDataType version with vector support.
-	AerospikeVersionSupportsVectorDataType = AerospikeVersion{8, 1, 0}
+	// AerospikeVersionSupportsVectorDataType is the first version with native vector bins.
+	AerospikeVersionSupportsVectorDataType = AerospikeVersion{8, 2, 1}
 )
 
 // String returns the string representation of the version.

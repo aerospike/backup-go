@@ -90,8 +90,12 @@ func TestDecoderReadVectorReusesBuffers(t *testing.T) {
 				assert.True(t, wantVector.(*a.Vector).Equal(gotVector), "bin %s differs", name)
 			}
 
-			// The raw buffer only grows, so it fits the largest bin.
+			// The buffers only grow, so they fit the largest bin.
 			assert.Equal(t, maxRaw, cap(r.vectorRaw))
+
+			if tt.base64Encoded {
+				assert.Equal(t, base64.StdEncoding.DecodedLen(maxRaw), cap(r.vectorDecoded))
+			}
 		})
 	}
 }

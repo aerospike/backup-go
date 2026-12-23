@@ -20,7 +20,7 @@ import "github.com/aerospike/backup-go/models"
 type EncoderConfig struct {
 	// Namespace is the namespace to back up.
 	Namespace string
-	// Do not apply base-64 encoding to BLOBs: Bytes, HLL, RawMap, RawList.
+	// Do not apply base-64 encoding to BLOBs: Bytes, HLL, RawMap, RawList, Vector.
 	Compact bool
 	// HasExpressionSIndex indicates whether the backup contains an expression SIndex.
 	// In that case an asb metaVersion will be bumped.

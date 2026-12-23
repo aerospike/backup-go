@@ -24,7 +24,7 @@ import (
 )
 
 // This file compares vector bin encoding on backup:
-//   - copy: Vector.Bytes allocates a copy per bin (the previous implementation).
+//   - copy: Vector.Bytes allocates a copy per bin (the simple baseline).
 //   - append: Encoder.appendVectorBin, the current implementation. It uses
 //     Vector.AppendBytes: straight into dst in compact mode, into a pooled
 //     buffer in base64 mode.

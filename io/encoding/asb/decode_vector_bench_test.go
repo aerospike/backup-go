@@ -25,7 +25,7 @@ import (
 
 // This file compares vector bin decoding on restore:
 //   - fresh: fresh slices from readBytesSized/readBase64BytesSized, then
-//     a.NewVectorFromBytes copies them again (the previous implementation).
+//     a.NewVectorFromBytes copies them again (the simple baseline).
 //   - scratch: Decoder.readVector, the current implementation. Bytes are read
 //     (and base64-decoded) into reusable decoder buffers, then
 //     a.NewVectorFromBytes makes the only owning copy.

@@ -384,7 +384,8 @@ func (ic *Client) GetRestoreStatus(ctx context.Context, namespace, jobID string,
 	})
 }
 
-// statusNode is the part of a cluster node the status and cluster-stable commands use.
+// statusNode is the part of a cluster node the status, cluster-stable and
+// version commands use.
 type statusNode interface {
 	infoGetter
 	IsActive() bool

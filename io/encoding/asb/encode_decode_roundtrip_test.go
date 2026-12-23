@@ -127,7 +127,7 @@ func roundTripCases() []roundTripCase {
 			compact: false,
 			record: roundTripRecord(
 				stringKey,
-				a.BinMap{"vector": mustRoundTripVector(a.NewVectorFloat32(make([]float32, 65536)))},
+				a.BinMap{"vector": largeRoundTripVector()},
 				3,
 				500,
 			),
@@ -137,7 +137,7 @@ func roundTripCases() []roundTripCase {
 			compact: true,
 			record: roundTripRecord(
 				stringKey,
-				a.BinMap{"vector": mustRoundTripVector(a.NewVectorFloat32(make([]float32, 65536)))},
+				a.BinMap{"vector": largeRoundTripVector()},
 				3,
 				500,
 			),
@@ -164,6 +164,17 @@ func mustRoundTripVector(vector *a.Vector, err a.Error) *a.Vector {
 	}
 
 	return vector
+}
+
+// largeRoundTripVector returns a vector of the maximum size. Its elements are
+// distinct, so that lost or moved elements are noticed.
+func largeRoundTripVector() *a.Vector {
+	elements := make([]float32, 65536)
+	for i := range elements {
+		elements[i] = float32(i + 1)
+	}
+
+	return mustRoundTripVector(a.NewVectorFloat32(elements))
 }
 
 func roundTripRecord(key *a.Key, bins a.BinMap, generation uint32, voidTime int64) *models.Record {

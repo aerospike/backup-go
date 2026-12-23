@@ -26,35 +26,70 @@ import (
 	infomodels "github.com/aerospike/backup-go/pkg/asinfo/models"
 )
 
-// GetVersion returns the lowest node version from the cluster.
+// versionRange holds the lowest and the highest version among the active nodes of
+// a cluster. They differ while the cluster is being upgraded.
+type versionRange struct {
+	lowest  infomodels.AerospikeVersion
+	highest infomodels.AerospikeVersion
+}
+
+// supportsBatchWrite reports whether every active node supports batch writes.
+func (r versionRange) supportsBatchWrite() bool {
+	return r.lowest.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsBatchWrites)
+}
+
+// supportsVectorDataType reports whether at least one active node supports vectors.
+func (r versionRange) supportsVectorDataType() bool {
+	return r.highest.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsVectorDataType)
+}
+
+// GetVersion returns the lowest version among the active nodes of the cluster.
 func (ic *Client) GetVersion(ctx context.Context) (infomodels.AerospikeVersion, error) {
-	return retryValue(ctx, ic.retryPolicy, func() (infomodels.AerospikeVersion, error) {
-		var zero infomodels.AerospikeVersion
+	versions, err := ic.getVersionRange(ctx)
 
-		nodes := ic.cluster.GetNodes()
-		if len(nodes) == 0 {
-			return zero, errNoNodesAvailable
-		}
+	return versions.lowest, err
+}
 
-		var lowestVersion infomodels.AerospikeVersion
-
-		for i, node := range nodes {
-			if !node.IsActive() {
-				continue
-			}
-
-			currentVersion, err := ic.getAerospikeVersion(node)
-			if err != nil {
-				return zero, fmt.Errorf("failed to get version from node %s: %w", node.String(), err)
-			}
-
-			if i == 0 || lowestVersion.IsGreater(currentVersion) {
-				lowestVersion = currentVersion
-			}
-		}
-
-		return lowestVersion, nil
+func (ic *Client) getVersionRange(ctx context.Context) (versionRange, error) {
+	return retryValue(ctx, ic.retryPolicy, func() (versionRange, error) {
+		return nodesVersionRange(ic, ic.cluster.GetNodes())
 	})
+}
+
+// nodesVersionRange reads the version of every active node. It fails if no node
+// is active, so a nil error means that the versions were read from the cluster.
+func nodesVersionRange[N statusNode](ic *Client, nodes []N) (versionRange, error) {
+	var (
+		result versionRange
+		found  bool
+	)
+
+	for _, node := range nodes {
+		if !node.IsActive() {
+			continue
+		}
+
+		version, err := ic.getAerospikeVersion(node)
+		if err != nil {
+			return versionRange{}, fmt.Errorf("failed to get version from node %s: %w", node.GetName(), err)
+		}
+
+		if !found || result.lowest.IsGreater(version) {
+			result.lowest = version
+		}
+
+		if !found || version.IsGreater(result.highest) {
+			result.highest = version
+		}
+
+		found = true
+	}
+
+	if !found {
+		return versionRange{}, errNoNodesAvailable
+	}
+
+	return result, nil
 }
 
 // GetSIndexInfo returns information about secondary indexes in the given namespace.
@@ -118,22 +153,24 @@ func (ic *Client) GetUDFs(ctx context.Context) ([]*models.UDF, error) {
 
 // SupportsBatchWrite reports whether the cluster version supports batch writes.
 func (ic *Client) SupportsBatchWrite(ctx context.Context) (bool, error) {
-	v, err := ic.GetVersion(ctx)
+	versions, err := ic.getVersionRange(ctx)
 	if err != nil {
 		return false, fmt.Errorf("failed to get aerospike version: %w", err)
 	}
 
-	return v.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsBatchWrites), nil
+	return versions.supportsBatchWrite(), nil
 }
 
-// SupportsVectorDataType reports whether the cluster version supports the vector data type.
+// SupportsVectorDataType reports whether at least one active node supports the vector
+// data type, so that records read from the cluster may hold vector bins. It does not
+// mean that the cluster accepts vector writes: for that every node must support them.
 func (ic *Client) SupportsVectorDataType(ctx context.Context) (bool, error) {
-	v, err := ic.GetVersion(ctx)
+	versions, err := ic.getVersionRange(ctx)
 	if err != nil {
 		return false, fmt.Errorf("failed to get aerospike version: %w", err)
 	}
 
-	return v.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsVectorDataType), nil
+	return versions.supportsVectorDataType(), nil
 }
 
 // GetRecordCount counts number of records in given namespace and sets.

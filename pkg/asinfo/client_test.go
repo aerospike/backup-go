@@ -4187,6 +4187,204 @@ func TestClient_GetClusterStableNoNodes(t *testing.T) {
 	assert.False(t, got)
 }
 
+// TestClient_SupportsFeatureNoNodes checks that the feature checks fail when the
+// cluster version cannot be read, instead of reporting the feature as unsupported.
+func TestClient_SupportsFeatureNoNodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		check func(context.Context, *Client) (bool, error)
+	}{
+		{
+			name: "batch write",
+			check: func(ctx context.Context, ic *Client) (bool, error) {
+				return ic.SupportsBatchWrite(ctx)
+			},
+		},
+		{
+			name: "vector data type",
+			check: func(ctx context.Context, ic *Client) (bool, error) {
+				return ic.SupportsVectorDataType(ctx)
+			},
+		},
+	}
+
+	nodeLists := map[string][]*a.Node{
+		"empty":    nil,
+		"inactive": {{}, {}},
+	}
+
+	for _, tt := range tests {
+		for listName, nodes := range nodeLists {
+			t.Run(tt.name+" "+listName, func(t *testing.T) {
+				t.Parallel()
+
+				mockNodeGetter := mocks.NewMockNodeGetter(t)
+				mockNodeGetter.EXPECT().GetNodes().Return(nodes).Once()
+
+				ic := newClient(mockNodeGetter, testInfoPolicy, models.NewRetryPolicy(0, 1, 0, nil))
+
+				got, err := tt.check(t.Context(), ic)
+
+				require.ErrorIs(t, err, errNoNodesAvailable)
+				assert.False(t, got)
+			})
+		}
+	}
+}
+
+// TestNodesVersionRange checks that inactive nodes are skipped wherever they are in
+// the list, and that the versions always come from a node that was asked.
+func TestNodesVersionRange(t *testing.T) {
+	t.Parallel()
+
+	type nodeBuild struct {
+		err    a.Error
+		build  string
+		active bool
+	}
+
+	v812 := infomodels.AerospikeVersion{Major: 8, Minor: 1, Patch: 2}
+	v820 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 0}
+	v821 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 1}
+
+	tests := []struct {
+		wantErr error
+		name    string
+		nodes   []nodeBuild
+		want    versionRange
+	}{
+		{
+			name:  "single node",
+			nodes: []nodeBuild{{build: "8.2.1.0", active: true}},
+			want:  versionRange{lowest: v821, highest: v821},
+		},
+		{
+			name: "lowest first",
+			nodes: []nodeBuild{
+				{build: "8.1.2.4", active: true},
+				{build: "8.2.0.0", active: true},
+				{build: "8.2.1.0", active: true},
+			},
+			want: versionRange{lowest: v812, highest: v821},
+		},
+		{
+			name: "highest first",
+			nodes: []nodeBuild{
+				{build: "8.2.1.0", active: true},
+				{build: "8.1.2.4", active: true},
+				{build: "8.2.0.0", active: true},
+			},
+			want: versionRange{lowest: v812, highest: v821},
+		},
+		{
+			name: "first node inactive",
+			nodes: []nodeBuild{
+				{},
+				{build: "8.2.1.0", active: true},
+				{build: "8.2.0.0", active: true},
+			},
+			want: versionRange{lowest: v820, highest: v821},
+		},
+		{
+			name:    "all nodes inactive",
+			nodes:   []nodeBuild{{}, {}},
+			wantErr: errNoNodesAvailable,
+		},
+		{
+			name:    "no nodes",
+			wantErr: errNoNodesAvailable,
+		},
+		{
+			name: "node fails",
+			nodes: []nodeBuild{
+				{build: "8.2.1.0", active: true},
+				{err: a.ErrNetTimeout, active: true},
+			},
+			wantErr: a.ErrNetTimeout,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			nodes := make([]*mocks.MockstatusNode, 0, len(tt.nodes))
+
+			for _, n := range tt.nodes {
+				m := mocks.NewMockstatusNode(t)
+				m.EXPECT().IsActive().Return(n.active).Once()
+				m.EXPECT().GetName().Return(testNodeA).Maybe()
+
+				if n.active {
+					m.EXPECT().RequestInfo(testInfoPolicy, []string{cmdBuild}).
+						Return(map[string]string{cmdBuild: n.build}, n.err).Once()
+				}
+
+				nodes = append(nodes, m)
+			}
+
+			ic := newClient(mocks.NewMockNodeGetter(t), testInfoPolicy, models.NewDefaultRetryPolicy())
+
+			got, err := nodesVersionRange(ic, nodes)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestVersionRangeSupports checks which end of the version range each feature uses:
+// batch writes need every node, reading vectors needs only one.
+func TestVersionRangeSupports(t *testing.T) {
+	t.Parallel()
+
+	v570 := infomodels.AerospikeVersion{Major: 5, Minor: 7, Patch: 0}
+	v600 := infomodels.AerospikeVersion{Major: 6, Minor: 0, Patch: 0}
+	v820 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 0}
+	v821 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 1}
+
+	tests := []struct {
+		name           string
+		give           versionRange
+		wantBatchWrite bool
+		wantVector     bool
+	}{
+		{name: "old cluster", give: versionRange{lowest: v570, highest: v570}},
+		{name: "mixed for batch writes", give: versionRange{lowest: v570, highest: v600}},
+		{
+			name:           "last version without vectors",
+			give:           versionRange{lowest: v820, highest: v820},
+			wantBatchWrite: true,
+		},
+		{
+			name:           "mixed for vectors",
+			give:           versionRange{lowest: v820, highest: v821},
+			wantBatchWrite: true,
+			wantVector:     true,
+		},
+		{
+			name:       "mixed for both",
+			give:       versionRange{lowest: v570, highest: v821},
+			wantVector: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantBatchWrite, tt.give.supportsBatchWrite())
+			assert.Equal(t, tt.wantVector, tt.give.supportsVectorDataType())
+		})
+	}
+}
+
 func TestResultCode(t *testing.T) {
 	t.Parallel()
 

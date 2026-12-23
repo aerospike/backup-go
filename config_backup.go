@@ -105,7 +105,7 @@ type ConfigBackup struct {
 	// File size limit (in bytes) for the backup. If a backup file exceeds this
 	// size threshold, a new file will be created. 0 for no file size limit.
 	FileLimit uint64
-	// Do not apply base-64 encoding to BLOBs: Bytes, HLL, RawMap, RawList.
+	// Do not apply base-64 encoding to BLOBs: Bytes, HLL, RawMap, RawList, Vector.
 	// Results in smaller backup files.
 	Compact bool
 	// Only include records that have no ttl set (persistent records).

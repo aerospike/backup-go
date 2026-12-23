@@ -112,6 +112,9 @@ const (
 	dtTypeMap     = "Map"
 	dtTypeGeoJSON = "GeoJSON"
 	dtTypeHLL     = "HLL"
+	dtTypeVector  = "Vector"
+
+	dtTypeVectorCompact = "VectorCompact"
 )
 
 // Bin names.
@@ -125,6 +128,7 @@ const (
 	dtBinMap     = "MapBin"
 	dtBinGeoJSON = "GeoJSONBin"
 	dtBinHLL     = "HLLBin"
+	dtBinVector  = "VectorBin"
 )
 
 // Map keys used by the nested structures.
@@ -187,6 +191,30 @@ const (
 	dtHLLNoMinHash = -1
 )
 
+// Vector generation. The element type rotates per record, so every size class
+// covers all of them.
+const (
+	// dtVectorHeaderSize is the serialized vector header: version, element type
+	// and dimension count.
+	dtVectorHeaderSize = 6
+	// dtVectorMaxSize is the largest serialized vector the server accepts: the
+	// header plus 256 KiB of elements.
+	dtVectorMaxSize = dtVectorHeaderSize + 256<<10
+	// dtVectorElementTypes is the number of vector element types.
+	dtVectorElementTypes = 4
+	// dtFloat16FiniteLimit bounds the magnitude bits of a float16 element below
+	// the all-ones exponent, which encodes NaN and infinity.
+	dtFloat16FiniteLimit = 0x7C00
+	dtFloat16SignBit     = 0x8000
+)
+
+// First line of a records file. The version is raised only when the cluster can
+// hold vectors, so that older releases can restore backups of older clusters.
+const (
+	dtRecordsHeaderDefault = "Version 3.1"
+	dtRecordsHeaderVector  = "Version 3.4"
+)
+
 // dtIntValues cycles through the edges of the integer particle.
 var dtIntValues = []int{0, 1, -1, math.MaxInt32, math.MinInt32, math.MaxInt64, math.MinInt64}
 
@@ -219,6 +247,8 @@ var (
 	dtClassMedium = dtSizeClass{name: "100kb", size: dtSizeMedium, records: dtRecordsDefault}
 	dtClassLarge  = dtSizeClass{name: "1mb", size: dtSizeLarge, records: dtRecordsLarge}
 	dtClassHuge   = dtSizeClass{name: "7mb", size: dtSizeHuge, records: dtRecordsHuge}
+
+	dtClassVectorMax = dtSizeClass{name: "max", size: dtVectorMaxSize, records: dtRecordsLarge}
 )
 
 // dtWriter populates one test set and reports the bins the database is expected
@@ -232,6 +262,10 @@ type dtSpec struct {
 	writer  dtWriter
 	name    string
 	classes []dtSizeClass
+	// needsVector skips the case on clusters without native vector support.
+	needsVector bool
+	// compact backs the case up without base64 encoding.
+	compact bool
 }
 
 // testBins is a collection of all supported bin types
@@ -438,6 +472,21 @@ func dtSpecs() []dtSpec {
 			writer:  dtHLLWriter{indexBits: dtHLLMediumIndexBits, minHashBits: dtHLLMediumMinHashBits},
 			classes: []dtSizeClass{dtClassMedium},
 		},
+		{
+			// A vector payload is capped at 256 KiB, so it has no large buckets.
+			name:        dtTypeVector,
+			writer:      dtVectorWriter{},
+			classes:     []dtSizeClass{dtClassSmall, dtClassMedium, dtClassVectorMax},
+			needsVector: true,
+		},
+		{
+			// Compact vectors have their own encoder and decoder paths.
+			name:        dtTypeVectorCompact,
+			writer:      dtVectorWriter{},
+			classes:     []dtSizeClass{dtClassSmall, dtClassMedium, dtClassVectorMax},
+			needsVector: true,
+			compact:     true,
+		},
 	}
 }
 
@@ -445,6 +494,10 @@ func dtSpecs() []dtSpec {
 // for a single (type, size) pair.
 func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec, class dtSizeClass) {
 	t.Helper()
+
+	if spec.needsVector && !dtClusterSupportsVector(client) {
+		t.Skip("cluster does not support native vector bins")
+	}
 
 	setName := dtSetName(spec.name, class.name)
 	t.Cleanup(func() {
@@ -476,14 +529,19 @@ func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec,
 
 	directory := path.Join(t.TempDir(), fmt.Sprintf("%s_%d", setName, time.Now().UnixNano()))
 
+	backupConfig := dtBackupConfig(setName, class.size)
+	backupConfig.Compact = spec.compact
+
 	bStat, rStat, err := runBackupRestoreLocal(
 		ctx,
 		client,
 		directory,
-		dtBackupConfig(setName, class.size),
+		backupConfig,
 		dtRestoreConfig(client, class.size),
 	)
 	require.NoError(t, err)
+
+	dtRequireRecordsHeader(t, client, directory)
 
 	// Validate stats.
 	require.Equal(t, uint64(class.records), bStat.GetReadRecords())
@@ -517,6 +575,33 @@ func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec,
 		// Generation is not compared: restore rewrites the record, so a fresh
 		// generation is expected. Void time is preserved and therefore is.
 		require.Equalf(t, expected.Expiration, actual.Expiration, "expiration mismatch: %v", key)
+	}
+}
+
+// dtRequireRecordsHeader asserts that every backup file in the directory starts
+// with the ASB version that matches the cluster. One node with vector support is
+// enough to raise the version, while writing vectors needs all of them, see
+// dtClusterSupportsVector.
+func dtRequireRecordsHeader(t *testing.T, client *a.Client, directory string) {
+	t.Helper()
+
+	want := dtRecordsHeaderDefault
+	if slices.ContainsFunc(client.GetNodes(), func(node *a.Node) bool {
+		return node.IsActive() && node.SupportsVector()
+	}) {
+		want = dtRecordsHeaderVector
+	}
+
+	entries, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+
+	for _, entry := range entries {
+		data, err := os.ReadFile(path.Join(directory, entry.Name()))
+		require.NoError(t, err)
+
+		header, _, _ := strings.Cut(string(data[:min(len(data), 64)]), "\n")
+		require.Equalf(t, want, header, "unexpected ASB version in %s", entry.Name())
 	}
 }
 
@@ -665,6 +750,100 @@ func (w dtHLLWriter) Write(client *a.Client, keys []*a.Key, _ int) (map[digestT]
 	}
 
 	return written, nil
+}
+
+// dtVectorWriter writes vector bins. Vector constructors validate their input,
+// so unlike dtGenWriter the generator can fail.
+type dtVectorWriter struct{}
+
+func (dtVectorWriter) Write(client *a.Client, keys []*a.Key, size int) (map[digestT]a.BinMap, error) {
+	policy := dtWritePolicy()
+	written := make(map[digestT]a.BinMap, len(keys))
+
+	for i, key := range keys {
+		vector, err := dtGenVector(size, i)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build vector for %s: %w", key, err)
+		}
+
+		bins := a.BinMap{dtBinVector: vector}
+		if err := client.Put(policy, key, bins); err != nil {
+			return nil, fmt.Errorf("failed to write record %s: %w", key, err)
+		}
+
+		written[string(key.Digest())] = bins
+	}
+
+	return written, nil
+}
+
+// dtGenVector builds a deterministic vector of roughly size bytes. The element
+// type rotates with idx.
+func dtGenVector(size, idx int) (*a.Vector, error) {
+	rnd := rand.New(rand.NewPCG(dtSeed, uint64(idx)))
+	payload := max(1, size-dtVectorHeaderSize)
+
+	var (
+		vector *a.Vector
+		err    a.Error
+	)
+
+	switch idx % dtVectorElementTypes {
+	case 0:
+		elements := make([]uint16, max(1, payload/2))
+		for i := range elements {
+			elements[i] = uint16(rnd.IntN(dtFloat16FiniteLimit))
+			if rnd.IntN(2) == 0 {
+				elements[i] |= dtFloat16SignBit
+			}
+		}
+
+		vector, err = a.NewVectorFloat16Bits(elements)
+	case 1:
+		elements := make([]int32, max(1, payload/4))
+		for i := range elements {
+			elements[i] = int32(rnd.Uint32()) // Wraps to negative values on purpose.
+		}
+
+		vector, err = a.NewVectorInt32(elements)
+	case 2:
+		elements := make([]float32, max(1, payload/4))
+		for i := range elements {
+			elements[i] = float32(rnd.NormFloat64())
+		}
+
+		vector, err = a.NewVectorFloat32(elements)
+	default:
+		elements := make([]float64, max(1, payload/8))
+		for i := range elements {
+			elements[i] = rnd.NormFloat64()
+		}
+
+		vector, err = a.NewVectorFloat64(elements)
+	}
+
+	// Checked separately: a nil a.Error must not become a non-nil error.
+	if err != nil {
+		return nil, err
+	}
+
+	return vector, nil
+}
+
+// dtClusterSupportsVector reports whether every node supports native vectors.
+func dtClusterSupportsVector(client *a.Client) bool {
+	nodes := client.GetNodes()
+	if len(nodes) == 0 {
+		return false
+	}
+
+	for _, node := range nodes {
+		if !node.SupportsVector() {
+			return false
+		}
+	}
+
+	return true
 }
 
 func dtGenInt(_, idx int) a.BinMap {
@@ -843,6 +1022,12 @@ func dtDescribe(value any) string {
 		return fmt.Sprintf("a.HLLValue(len=%d)", len(v))
 	case a.GeoJSONValue:
 		return fmt.Sprintf("a.GeoJSONValue(len=%d)", len(v))
+	case *a.Vector:
+		if v == nil {
+			return "*a.Vector(nil)"
+		}
+
+		return fmt.Sprintf("*a.Vector(type=%s, dimensions=%d)", v.ElementType(), v.Dimensions())
 	case []any:
 		return fmt.Sprintf("[]any(len=%d)", len(v))
 	case map[any]any:
@@ -1987,7 +2172,7 @@ func TestRestoreExpiredRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, w)
 
-	encoder := NewEncoder(testASNamespace, false, models.SIndexInfo{})
+	encoder := NewEncoder(testASNamespace, false, false, models.SIndexInfo{})
 
 	header := encoder.GetHeader(true)
 

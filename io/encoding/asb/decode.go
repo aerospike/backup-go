@@ -814,7 +814,6 @@ var bytesBinTypes = map[byte]struct{}{
 	binTypeBytesHLL:    {},
 	binTypeBytesMap:    {},
 	binTypeBytesList:   {},
-	binTypeVector:      {},
 }
 
 // these are types that are stored as msgPack encoded bytes

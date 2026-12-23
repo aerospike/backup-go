@@ -119,10 +119,10 @@ func (e *Encoder) GetHeader(isRecords bool) []byte {
 
 func (e *Encoder) headerVersion(isRecords bool) string {
 	if isRecords {
-		return version31.toString()
+		return e.config.getRecordsVersion().toString()
 	}
 
-	return e.config.getVersion().toString()
+	return e.config.getMetadataVersion().toString()
 }
 
 func (e *Encoder) appendRecord(dst []byte, r *models.Record) ([]byte, error) {
@@ -296,6 +296,8 @@ func (e *Encoder) appendRecordBin(dst []byte, name string, value any, number *[3
 		return appendStringBin(dst, binGeoJSONTypePrefix, name, string(value), number), nil
 	case *a.RawBlobValue:
 		return e.appendRawBlobBin(dst, name, value, number)
+	case *a.Vector:
+		return e.appendVectorBin(dst, name, value, number)
 	case nil:
 		return appendBinName(dst, binNilTypePrefix, name, '\n'), nil
 	default:
@@ -333,6 +335,59 @@ func appendBase64Bin(dst, prefix []byte, name string, value []byte, number *[32]
 	dst = append(dst, strconv.AppendInt(number[:0], int64(base64.StdEncoding.EncodedLen(len(value))), 10)...)
 	dst = append(dst, ' ')
 	dst = appendBase64(dst, value)
+
+	return append(dst, '\n')
+}
+
+// vectorBufPool holds buffers for serialized vectors in base64 mode. Base64
+// encoding needs a separate source, so the vector can't be appended straight
+// to dst. A pool is used because the Encoder is shared by parallel writers.
+var vectorBufPool = sync.Pool{
+	New: func() any { return new([]byte) },
+}
+
+// appendVectorBin appends a vector bin using Vector.AppendBytes, so no
+// per-bin garbage is produced.
+func (e *Encoder) appendVectorBin(dst []byte, name string, value *a.Vector, number *[32]byte) ([]byte, error) {
+	if value == nil {
+		return dst, fmt.Errorf("%w: vector bin %q is nil", errclass.ErrCorruptData, name)
+	}
+
+	if e.config.Compact {
+		return appendVectorCompactBin(dst, name, value, number), nil
+	}
+
+	bufPtr, ok := vectorBufPool.Get().(*[]byte)
+	if !ok {
+		bufPtr = new([]byte)
+	}
+
+	wire := value.AppendBytes((*bufPtr)[:0])
+	dst = appendBase64Bin(dst, binVectorTypePrefix, name, wire, number)
+
+	*bufPtr = wire
+	vectorBufPool.Put(bufPtr)
+
+	return dst, nil
+}
+
+// appendVectorCompactBin appends a compact vector bin without a temporary
+// buffer. The vector length is unknown until it is serialized, so the vector
+// is appended first and then moved right to make room for "<length> ".
+func appendVectorCompactBin(dst []byte, name string, value *a.Vector, number *[32]byte) []byte {
+	dst = appendBinName(dst, binVectorTypeCompactPrefix, name, ' ')
+
+	start := len(dst)
+	dst = value.AppendBytes(dst)
+	n := len(dst) - start
+
+	size := strconv.AppendInt(number[:0], int64(n), 10)
+	size = append(size, ' ')
+
+	// Grow dst by len(size), then shift the vector and put the size before it.
+	dst = append(dst, size...)
+	copy(dst[start+len(size):], dst[start:start+n])
+	copy(dst[start:], size)
 
 	return append(dst, '\n')
 }

@@ -16,102 +16,108 @@ package aerospike
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestThrottleLimiter_NotifyUnblocksWait(t *testing.T) {
-	// Use a small timeout to keep tests fast
-	timeout := 10 * time.Second
-	tl := NewThrottleLimiter(2, timeout)
-	ctx := t.Context()
+	t.Parallel()
 
-	var wokenUp atomic.Int32
-	go func() {
-		tl.Wait(ctx)
-		wokenUp.Add(1)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		tl := NewThrottleLimiter(2, 10*time.Second)
+		ctx := t.Context()
+		start := time.Now()
 
-	// Give the goroutine a moment to enter Wait
-	time.Sleep(100 * time.Millisecond)
+		var wokenUp atomic.Int32
+		go func() {
+			tl.Wait(ctx)
+			wokenUp.Add(1)
+		}()
 
-	if wokenUp.Load() != 0 {
-		t.Error("Wait should have blocked")
-	}
+		synctest.Wait()
+		require.Zero(t, wokenUp.Load(), "Wait should have blocked")
 
-	tl.Notify(ctx)
+		tl.Notify(ctx)
 
-	// Check if it woke up (using a small retry loop or timeout)
-	time.Sleep(100 * time.Millisecond)
-	if wokenUp.Load() != 1 {
-		t.Error("Wait should have been unblocked by Notify")
-	}
+		synctest.Wait()
+		require.Equal(t, int32(1), wokenUp.Load(), "Wait should have been unblocked by Notify")
+		require.Zero(t, time.Since(start), "Wait should not have waited for the timeout")
+	})
 }
 
 func TestThrottleLimiter_OneNotifyPerWait(t *testing.T) {
-	tl := NewThrottleLimiter(5, 10*time.Second)
-	ctx := t.Context()
+	t.Parallel()
 
-	var wokenCount atomic.Int32
-	wg := sync.WaitGroup{}
+	const waiters = 3
 
-	// Start 3 waiters
-	for range 3 {
-		wg.Go(func() {
-			tl.Wait(ctx)
-			wokenCount.Add(1)
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		tl := NewThrottleLimiter(5, 10*time.Second)
+		ctx := t.Context()
+		start := time.Now()
 
-	time.Sleep(100 * time.Millisecond)
+		var wokenCount atomic.Int32
+		for range waiters {
+			go func() {
+				tl.Wait(ctx)
+				wokenCount.Add(1)
+			}()
+		}
 
-	// First Notify
-	tl.Notify(ctx)
-	time.Sleep(100 * time.Millisecond)
-	if wokenCount.Load() != 1 {
-		t.Errorf("Expected 1 woken waiter, got %d", wokenCount.Load())
-	}
+		synctest.Wait()
+		require.Zero(t, wokenCount.Load(), "Wait should have blocked")
 
-	// Second Notify
-	tl.Notify(ctx)
-	time.Sleep(100 * time.Millisecond)
-	if wokenCount.Load() != 2 {
-		t.Errorf("Expected 2 woken waiters, got %d", wokenCount.Load())
-	}
+		for i := range waiters {
+			tl.Notify(ctx)
+
+			synctest.Wait()
+			require.Equal(t, int32(i+1), wokenCount.Load(), "each Notify should wake one waiter")
+		}
+
+		require.Zero(t, time.Since(start), "Wait should not have waited for the timeout")
+	})
 }
 
 func TestThrottleLimiter_TimeoutFallback(t *testing.T) {
-	// Use very short timeout for test
-	shortTimeout := 100 * time.Millisecond
-	tl := NewThrottleLimiter(2, shortTimeout)
-	ctx := t.Context()
+	t.Parallel()
 
-	start := time.Now()
-	tl.Wait(ctx)
-	duration := time.Since(start)
+	const (
+		timeout = 100 * time.Millisecond
+		// Bounds of the random jitter that Wait adds to the timeout.
+		minJitter = 1 * time.Second
+		maxJitter = 2 * time.Second
+	)
 
-	// jitter adds 1-2s, so we expect duration > 1.1s
-	if duration < 1*time.Second {
-		t.Errorf("Wait returned too early: %v", duration)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		tl := NewThrottleLimiter(2, timeout)
+		start := time.Now()
+
+		tl.Wait(t.Context())
+
+		elapsed := time.Since(start)
+		require.GreaterOrEqual(t, elapsed, timeout+minJitter)
+		require.LessOrEqual(t, elapsed, timeout+maxJitter)
+	})
 }
 
 func TestThrottleLimiter_ContextCancel(t *testing.T) {
-	tl := NewThrottleLimiter(2, 10*time.Second)
-	ctx, cancel := context.WithCancel(t.Context())
+	t.Parallel()
 
-	start := time.Now()
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
-	}()
+	const cancelAfter = 100 * time.Millisecond
 
-	tl.Wait(ctx)
-	duration := time.Since(start)
+	synctest.Test(t, func(t *testing.T) {
+		tl := NewThrottleLimiter(2, 10*time.Second)
 
-	if duration > 1*time.Second {
-		t.Errorf("Wait should have returned immediately on context cancel, took %v", duration)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), cancelAfter)
+		defer cancel()
+
+		start := time.Now()
+
+		tl.Wait(ctx)
+
+		require.Equal(t, cancelAfter, time.Since(start), "Wait should return as soon as the context is done")
+	})
 }

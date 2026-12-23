@@ -17,6 +17,7 @@ package aerospike
 import (
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
@@ -70,31 +71,33 @@ func TestRestoreWriterRecord(t *testing.T) {
 func TestRestoreWriterRecordFail(t *testing.T) {
 	t.Parallel()
 
-	namespace := "test"
-	set := ""
-	key, _ := a.NewKey(namespace, set, "key")
-	mockDBWriter := mocks.NewMockdbWriter(t)
-	policy := &a.WritePolicy{}
-	stats := models.NewRestoreStats()
-	rpsCollector := metrics.NewCollector(t.Context(), slog.Default(), metrics.RecordsPerSecond,
-		testMetricMessage, true)
-	writer := newRecordWriter(
-		t.Context(), mockDBWriter, policy, stats, slog.Default(), false, 1, nil, rpsCollector, false)
-	rec := models.Record{
-		Record: &a.Record{
-			Key: key,
-			Bins: a.BinMap{
-				"key0": "hi",
-				"key1": 1,
+	synctest.Test(t, func(t *testing.T) {
+		namespace := "test"
+		set := ""
+		key, _ := a.NewKey(namespace, set, "key")
+		mockDBWriter := mocks.NewMockdbWriter(t)
+		policy := &a.WritePolicy{}
+		stats := models.NewRestoreStats()
+		rpsCollector := metrics.NewCollector(t.Context(), slog.Default(), metrics.RecordsPerSecond,
+			testMetricMessage, true)
+		writer := newRecordWriter(
+			t.Context(), mockDBWriter, policy, stats, slog.Default(), false, 1, nil, rpsCollector, false)
+		rec := models.Record{
+			Record: &a.Record{
+				Key: key,
+				Bins: a.BinMap{
+					"key0": "hi",
+					"key1": 1,
+				},
 			},
-		},
-	}
-	mockDBWriter.EXPECT().Put(policy, rec.Key, rec.Bins).Return(a.ErrInvalidParam)
-	err := writer.writeRecord(&rec)
-	require.Error(t, err)
-	require.Equal(t, 0, int(stats.GetRecordsInserted()))
+		}
+		mockDBWriter.EXPECT().Put(policy, rec.Key, rec.Bins).Return(a.ErrInvalidParam)
+		err := writer.writeRecord(&rec)
+		require.Error(t, err)
+		require.Equal(t, 0, int(stats.GetRecordsInserted()))
 
-	mockDBWriter.AssertExpectations(t)
+		mockDBWriter.AssertExpectations(t)
+	})
 }
 
 func TestRestoreWriterWithPolicy(t *testing.T) {

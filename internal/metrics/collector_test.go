@@ -18,6 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -111,36 +112,43 @@ func TestPerSecondCollector_GetLastResult(t *testing.T) {
 }
 
 func TestPerSecondCollector_Report(t *testing.T) {
-	logger := slog.New(slog.DiscardHandler)
+	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	const (
+		before = 10
+		after  = 20
+	)
 
-	collector := NewCollector(ctx, logger, RecordsPerSecond, testMetricMessage, true)
-	assert.NotNil(t, collector)
+	synctest.Test(t, func(t *testing.T) {
+		logger := slog.New(slog.DiscardHandler)
 
-	for range 10 {
-		collector.Increment()
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	time.Sleep(1500 * time.Millisecond)
+		collector := NewCollector(ctx, logger, RecordsPerSecond, testMetricMessage, true)
+		assert.NotNil(t, collector)
 
-	result := collector.GetLastResult()
-	assert.Positive(t, result, "Expected RecordsPerSecond to be greater than 0")
+		for range before {
+			collector.Increment()
+		}
 
-	cancel()
+		// The collector reports every second, so stop between two reports.
+		time.Sleep(1500 * time.Millisecond)
 
-	time.Sleep(100 * time.Millisecond)
+		assert.Equal(t, uint64(before), collector.GetLastResult())
 
-	prevResult := collector.GetLastResult()
-	for range 10 {
-		collector.Increment()
-	}
+		cancel()
+		synctest.Wait()
 
-	time.Sleep(1500 * time.Millisecond)
+		for range after {
+			collector.Increment()
+		}
 
-	assert.Equal(t, prevResult, collector.GetLastResult(),
-		"Expected RecordsPerSecond to remain unchanged after context cancellation")
+		time.Sleep(time.Second)
+
+		assert.Equal(t, uint64(before), collector.GetLastResult(),
+			"Expected RecordsPerSecond to remain unchanged after context cancellation")
+	})
 }
 
 func TestPerSecondCollector_Increment(t *testing.T) {
@@ -224,26 +232,22 @@ func TestPerSecondCollector_Add(t *testing.T) {
 }
 
 func TestPerSecondCollector_KilobytesPerSecond(t *testing.T) {
-	logger := slog.New(slog.DiscardHandler)
+	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	const kilobytes = 3
 
-	collector := NewCollector(ctx, logger, KilobytesPerSecond, testMetricMessage, true)
-	assert.NotNil(t, collector)
-	assert.Equal(t, KilobytesPerSecond.String(), collector.name)
+	synctest.Test(t, func(t *testing.T) {
+		logger := slog.New(slog.DiscardHandler)
 
-	// because of rounding to uint, we should use 1024 for the test.
-	collector.Add(1025)
+		collector := NewCollector(t.Context(), logger, KilobytesPerSecond, testMetricMessage, true)
+		assert.NotNil(t, collector)
+		assert.Equal(t, KilobytesPerSecond.String(), collector.name)
 
-	time.Sleep(1500 * time.Millisecond)
+		collector.Add(kilobytes * 1024)
 
-	result := collector.GetLastResult()
-	assert.Positive(t, result, "Expected KilobytesPerSecond to be greater than 0")
+		// The collector reports every second, so stop between two reports.
+		time.Sleep(1500 * time.Millisecond)
 
-	// The result should be approximately 1 KB/s (with some tolerance for timing variations)
-	// Since we added 1024 bytes and waited ~1 second
-	assert.InDelta(t, 1.0, result, 0.5, "Expected approximately 1 KB/s")
-
-	cancel()
+		assert.Equal(t, uint64(kilobytes), collector.GetLastResult())
+	})
 }

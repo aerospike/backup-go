@@ -19,6 +19,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aerospike/backup-go/models"
@@ -32,176 +33,188 @@ const testParallel = 10
 func TestPools_RunReaderBackupPool(t *testing.T) {
 	t.Parallel()
 
-	readMock := mocks.NewMockReader(t)
-	var (
-		mockCounter  int
-		counterMutex sync.Mutex
-	)
+	synctest.Test(t, func(t *testing.T) {
+		readMock := mocks.NewMockReader(t)
+		var (
+			mockCounter  int
+			counterMutex sync.Mutex
+		)
 
-	readMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		counterMutex.Lock()
-		currentCount := mockCounter
-		if currentCount < testCount*testParallel {
-			mockCounter++
+		readMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			counterMutex.Lock()
+			currentCount := mockCounter
+			if currentCount < testCount*testParallel {
+				mockCounter++
+				counterMutex.Unlock()
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
 			counterMutex.Unlock()
-			time.Sleep(testDelay)
-			return testToken(), nil
-		}
-		counterMutex.Unlock()
 
-		return nil, io.EOF
+			return nil, io.EOF
+		})
+
+		readMock.EXPECT().Close()
+
+		newProcessorMock := func() Processor {
+			m := mocks.NewMockProcessor(t)
+			m.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+			return m
+		}
+
+		pool := NewReaderPool([]Reader{readMock, readMock, readMock}, newProcessorMock)
+		require.NotNil(t, pool)
+
+		err := pool.Run(t.Context())
+		require.NoError(t, err)
+
+		var resultCounter int
+		for i := range pool.Outputs {
+			for range pool.Outputs[i] {
+				resultCounter++
+			}
+		}
+
+		require.Equal(t, testCount*testParallel, resultCounter)
 	})
-
-	readMock.EXPECT().Close()
-
-	newProcessorMock := func() Processor {
-		m := mocks.NewMockProcessor(t)
-		m.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-		return m
-	}
-
-	pool := NewReaderPool([]Reader{readMock, readMock, readMock}, newProcessorMock)
-	require.NotNil(t, pool)
-
-	err := pool.Run(t.Context())
-	require.NoError(t, err)
-
-	var resultCounter int
-	for i := range pool.Outputs {
-		for range pool.Outputs[i] {
-			resultCounter++
-		}
-	}
-
-	require.Equal(t, testCount*testParallel, resultCounter)
 }
 
 func TestPools_RunReaderBackupPoolError(t *testing.T) {
 	t.Parallel()
 
-	readMock := mocks.NewMockReader(t)
-	var (
-		mockCounter  int
-		counterMutex sync.Mutex
-	)
+	synctest.Test(t, func(t *testing.T) {
+		readMock := mocks.NewMockReader(t)
+		var (
+			mockCounter  int
+			counterMutex sync.Mutex
+		)
 
-	readMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		counterMutex.Lock()
-		currentCount := mockCounter
-		if currentCount < testCount {
-			mockCounter++
+		readMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			counterMutex.Lock()
+			currentCount := mockCounter
+			if currentCount < testCount {
+				mockCounter++
+				counterMutex.Unlock()
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
 			counterMutex.Unlock()
-			time.Sleep(testDelay)
-			return testToken(), nil
+
+			return nil, errTest
+		})
+
+		readMock.EXPECT().Close()
+
+		newProcessorMock := func() Processor {
+			m := mocks.NewMockProcessor(t)
+			m.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+			return m
 		}
-		counterMutex.Unlock()
 
-		return nil, errTest
+		pool := NewReaderPool([]Reader{readMock, readMock, readMock}, newProcessorMock)
+		require.NotNil(t, pool)
+
+		err := pool.Run(t.Context())
+		require.ErrorIs(t, err, errTest)
 	})
-
-	readMock.EXPECT().Close()
-
-	newProcessorMock := func() Processor {
-		m := mocks.NewMockProcessor(t)
-		m.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-		return m
-	}
-
-	pool := NewReaderPool([]Reader{readMock, readMock, readMock}, newProcessorMock)
-	require.NotNil(t, pool)
-
-	err := pool.Run(t.Context())
-	require.ErrorIs(t, err, errTest)
 }
 
 func TestPools_RunNewWriterBackupPool(t *testing.T) {
 	t.Parallel()
 
-	writeMock := mocks.NewMockWriter(t)
-	var (
-		mockCounterWrite int
-		writeMutex       sync.Mutex
-	)
+	synctest.Test(t, func(t *testing.T) {
+		writeMock := mocks.NewMockWriter(t)
+		var (
+			mockCounterWrite int
+			writeMutex       sync.Mutex
+		)
 
-	writeMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		writeMutex.Lock()
-		mockCounterWrite++
-		writeMutex.Unlock()
-		return testSize, nil
-	})
+		writeMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			writeMutex.Lock()
+			mockCounterWrite++
+			writeMutex.Unlock()
+			return testSize, nil
+		})
 
-	writeMock.EXPECT().Close().Return(nil)
+		writeMock.EXPECT().Close().Return(nil)
 
-	writers := make([]Writer, testParallel)
-	for i := range testParallel {
-		writers[i] = writeMock
-	}
+		writers := make([]Writer, testParallel)
+		for i := range testParallel {
+			writers[i] = writeMock
+		}
 
-	pool := NewWriterPool(writers, nil)
-	require.NotNil(t, pool)
+		pool := NewWriterPool(writers, nil)
+		require.NotNil(t, pool)
 
-	go func() {
-		for range testCount {
-			for i := range pool.Inputs {
-				time.Sleep(testDelay)
-				pool.Inputs[i] <- testToken()
+		go func() {
+			for range testCount {
+				for i := range pool.Inputs {
+					time.Sleep(testDelay)
+					pool.Inputs[i] <- testToken()
+				}
 			}
-		}
 
-		for i := range pool.Inputs {
-			close(pool.Inputs[i])
-		}
-	}()
+			for i := range pool.Inputs {
+				close(pool.Inputs[i])
+			}
+		}()
 
-	err := pool.Run(t.Context())
-	require.NoError(t, err)
+		err := pool.Run(t.Context())
+		require.NoError(t, err)
 
-	require.Equal(t, testCount*testParallel, mockCounterWrite)
+		require.Equal(t, testCount*testParallel, mockCounterWrite)
+	})
 }
 
 func TestPools_RunNewWriterBackupPoolError(t *testing.T) {
 	t.Parallel()
 
-	writeMock := mocks.NewMockWriter(t)
-	var (
-		mockCounter  int
-		counterMutex sync.Mutex
-	)
+	synctest.Test(t, func(t *testing.T) {
+		writeMock := mocks.NewMockWriter(t)
+		var (
+			mockCounter  int
+			counterMutex sync.Mutex
+		)
 
-	writeMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		counterMutex.Lock()
-		currentCount := mockCounter
-		if currentCount < testCount {
-			mockCounter++
-			counterMutex.Unlock()
-			time.Sleep(testDelay)
-			return testSize, nil
-		}
-		counterMutex.Unlock()
-
-		return 0, errTest
-	})
-
-	writeMock.EXPECT().Close().Return(nil)
-
-	pool := NewWriterPool([]Writer{writeMock, writeMock, writeMock}, nil)
-	require.NotNil(t, pool)
-
-	go func() {
-		for range testCount * 2 {
-			for i := range pool.Inputs {
+		writeMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			counterMutex.Lock()
+			currentCount := mockCounter
+			if currentCount < testCount {
+				mockCounter++
+				counterMutex.Unlock()
 				time.Sleep(testDelay)
-				pool.Inputs[i] <- testToken()
+				return testSize, nil
 			}
-		}
+			counterMutex.Unlock()
 
-		for i := range pool.Inputs {
-			close(pool.Inputs[i])
-		}
-	}()
+			return 0, errTest
+		})
 
-	err := pool.Run(t.Context())
-	require.ErrorIs(t, err, errTest)
+		writeMock.EXPECT().Close().Return(nil)
+
+		pool := NewWriterPool([]Writer{writeMock, writeMock, writeMock}, nil)
+		require.NotNil(t, pool)
+
+		var producer sync.WaitGroup
+		// The producer outlives the failed pool and must exit before the bubble ends.
+		defer producer.Wait()
+
+		producer.Go(func() {
+			for range testCount * 2 {
+				for i := range pool.Inputs {
+					time.Sleep(testDelay)
+					pool.Inputs[i] <- testToken()
+				}
+			}
+
+			for i := range pool.Inputs {
+				close(pool.Inputs[i])
+			}
+		})
+
+		err := pool.Run(t.Context())
+		require.ErrorIs(t, err, errTest)
+	})
 }

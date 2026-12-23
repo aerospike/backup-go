@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aerospike/backup-go/io/storage/common/mocks"
@@ -234,99 +235,111 @@ func TestRetryableReader_Read(t *testing.T) {
 	t.Run("Network error with successful retry", func(t *testing.T) {
 		t.Parallel()
 
-		failingReader := errReadCloser{err: syscall.ECONNRESET}
-		successReader := nopReadCloser(make([]byte, 10))
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
 
-		rrMock := mocks.NewMockrangeReader(t)
-		rrMock.On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
-			Return(failingReader, nil).Once().
-			On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
-			Return(successReader, nil).Once()
-		rrMock.On("GetSize").
-			Return(testSize)
-		rrMock.On("GetInfo").
-			Return(testFileInfo)
+			failingReader := errReadCloser{err: syscall.ECONNRESET}
+			successReader := nopReadCloser(make([]byte, 10))
 
-		rr, err := NewRetryableReader(
-			ctx,
-			rrMock,
-			policy,
-			logger,
-		)
-		require.NoError(t, err)
-		defer sneakyClose(rr)
+			rrMock := mocks.NewMockrangeReader(t)
+			rrMock.On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
+				Return(failingReader, nil).Once().
+				On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
+				Return(successReader, nil).Once()
+			rrMock.On("GetSize").
+				Return(testSize)
+			rrMock.On("GetInfo").
+				Return(testFileInfo)
 
-		rr.offset = 5
+			rr, err := NewRetryableReader(
+				ctx,
+				rrMock,
+				policy,
+				logger,
+			)
+			require.NoError(t, err)
+			defer sneakyClose(rr)
 
-		buf := make([]byte, 10)
-		n, err := rr.Read(buf)
-		require.NoError(t, err)
-		require.Equal(t, 10, n)
-		require.Equal(t, int64(15), rr.offset)
+			rr.offset = 5
+
+			buf := make([]byte, 10)
+			n, err := rr.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, 10, n)
+			require.Equal(t, int64(15), rr.offset)
+		})
 	})
 
 	t.Run("Network error - failed to reopen stream", func(t *testing.T) {
 		t.Parallel()
 
-		reader := &seqReadCloser{
-			reads: []readResult{
-				{n: 5, err: io.ErrUnexpectedEOF},
-				{n: 5, err: nil},
-			},
-		}
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
 
-		rrMock := mocks.NewMockrangeReader(t)
-		// First call ok.
-		rrMock.EXPECT().OpenRange(ctx, mock.Anything, mock.Anything).Return(reader, nil).Once().
-			// Second call fails.
-			On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
-			Return(nil, errTest)
-		rrMock.On("GetSize").
-			Return(testSize)
-		rrMock.On("GetInfo").
-			Return(testFileInfo)
+			reader := &seqReadCloser{
+				reads: []readResult{
+					{n: 5, err: io.ErrUnexpectedEOF},
+					{n: 5, err: nil},
+				},
+			}
 
-		rr, err := NewRetryableReader(
-			ctx,
-			rrMock,
-			policy,
-			logger,
-		)
-		require.NoError(t, err)
-		defer sneakyClose(rr)
+			rrMock := mocks.NewMockrangeReader(t)
+			// First call ok.
+			rrMock.EXPECT().OpenRange(ctx, mock.Anything, mock.Anything).Return(reader, nil).Once().
+				// Second call fails.
+				On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
+				Return(nil, errTest)
+			rrMock.On("GetSize").
+				Return(testSize)
+			rrMock.On("GetInfo").
+				Return(testFileInfo)
 
-		buf := make([]byte, 2048)
-		n, err := rr.Read(buf)
-		require.NoError(t, err)
-		require.Equal(t, 5, n)
+			rr, err := NewRetryableReader(
+				ctx,
+				rrMock,
+				policy,
+				logger,
+			)
+			require.NoError(t, err)
+			defer sneakyClose(rr)
+
+			buf := make([]byte, 2048)
+			n, err := rr.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, 5, n)
+		})
 	})
 
 	t.Run("Non-network error", func(t *testing.T) {
 		t.Parallel()
 
-		reader := errReadCloser{err: errNonNetwork}
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
 
-		rrMock := mocks.NewMockrangeReader(t)
-		rrMock.On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
-			Return(reader, nil)
-		rrMock.On("GetSize").
-			Return(testSize)
-		rrMock.On("GetInfo").
-			Return(testFileInfo)
+			reader := errReadCloser{err: errNonNetwork}
 
-		rr, err := NewRetryableReader(
-			ctx,
-			rrMock,
-			policy,
-			logger,
-		)
-		require.NoError(t, err)
-		defer sneakyClose(rr)
+			rrMock := mocks.NewMockrangeReader(t)
+			rrMock.On("OpenRange", mock.Anything, mock.Anything, mock.Anything).
+				Return(reader, nil)
+			rrMock.On("GetSize").
+				Return(testSize)
+			rrMock.On("GetInfo").
+				Return(testFileInfo)
 
-		buf := make([]byte, 10)
-		n, err := rr.Read(buf)
-		require.ErrorIs(t, err, errNonNetwork)
-		require.Equal(t, 0, n)
+			rr, err := NewRetryableReader(
+				ctx,
+				rrMock,
+				policy,
+				logger,
+			)
+			require.NoError(t, err)
+			defer sneakyClose(rr)
+
+			buf := make([]byte, 10)
+			n, err := rr.Read(buf)
+			require.ErrorIs(t, err, errNonNetwork)
+			require.Equal(t, 0, n)
+		})
 	})
 
 	t.Run("Exceeded retry attempts", func(t *testing.T) {

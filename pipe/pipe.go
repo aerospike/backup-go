@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/aerospike/backup-go/internal/bandwidth"
+	"github.com/aerospike/backup-go/models"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -27,7 +28,10 @@ import (
 type Pipe struct {
 	readPool  *Pool
 	writePool *Pool
-	fanout    *Fanout
+	// fanout is nil for the Fixed strategy: readers are connected to writers directly.
+	fanout *Fanout
+	// queues are the channels connecting readers to writers when there is no fanout.
+	queues []chan *models.Token
 	// Mutex used to avoid race condition on metrics check after a pipeline was stopped.
 	fanMu sync.Mutex
 }
@@ -40,7 +44,22 @@ func NewPipe(
 	limiter *bandwidth.Limiter,
 	strategy FanoutStrategy,
 ) (*Pipe, error) {
+	if err := validateFanout(len(readers), len(writers), strategy); err != nil {
+		return nil, fmt.Errorf("failed to create fanout: %w", err)
+	}
+
 	readPool := NewReaderPool(readers, pc)
+
+	// With a one-to-one mapping there is nothing to route. Connect each reader to its
+	// writer, not to pay for a relay goroutine and one more channel for every token.
+	if strategy == Fixed {
+		return &Pipe{
+			readPool:  readPool,
+			writePool: newConnectedWriterPool(writers, readPool.Outputs, limiter),
+			queues:    readPool.Outputs,
+		}, nil
+	}
+
 	writePool := NewWriterPool(writers, limiter)
 	// Swap channels!
 	// Output of readPool is an input of fanout.
@@ -72,15 +91,18 @@ func (p *Pipe) Run(ctx context.Context) error {
 	})
 
 	// Fanout runs goroutine for each reader channel that routes messages to writers according to pipe strategy.
-	errGroup.Go(func() error {
-		p.fanout.Run(ctx)
-		return nil
-	})
+	if p.fanout != nil {
+		errGroup.Go(func() error {
+			p.fanout.Run(ctx)
+			return nil
+		})
+	}
 
 	return errGroup.Wait()
 }
 
 // GetMetrics returns the accumulated length for input and output channels.
+// Readers connected to writers directly share a channel, it is counted as an input.
 func (p *Pipe) GetMetrics() (in, out int) {
 	// Lock before reading metrics from fanout.
 	p.fanMu.Lock()
@@ -90,7 +112,11 @@ func (p *Pipe) GetMetrics() (in, out int) {
 		return p.fanout.GetMetrics()
 	}
 
-	return 0, 0
+	for _, queue := range p.queues {
+		in += len(queue)
+	}
+
+	return in, 0
 }
 
 // Close clean memory for GC.
@@ -108,7 +134,6 @@ func (p *Pipe) Close() {
 	p.fanMu.Lock()
 	defer p.fanMu.Unlock()
 
-	if p.fanout != nil {
-		p.fanout = nil
-	}
+	p.fanout = nil
+	p.queues = nil
 }

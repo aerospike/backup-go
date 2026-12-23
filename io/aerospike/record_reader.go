@@ -254,7 +254,7 @@ func (r *singleRecordReader) handleResult(res *a.Result) (*models.Token, error) 
 		r.config.rpsCollector.Increment()
 	}
 
-	return models.NewRecordToken(&models.Record{Record: res.Record}, 0, nil), nil
+	return models.NewAerospikeRecordToken(res.Record, nil), nil
 }
 
 // finishActiveScan closes the current scan, notifies the throttler, and advances setIndex.

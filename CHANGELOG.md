@@ -302,6 +302,16 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 - The error of `asinfo.Client.StartBackup` and `asinfo.Client.StartRestore` after a failed
   start whose status could not be read keeps the status error as text only, so `errors.Is`,
   `errors.As` and `asinfo.ResultCode` see the start error alone. (BKRS-572)
+- Backups use less CPU per record, most noticeably with many small records and with a state file.
+  Restore and the backup file format are not affected:
+  - the state of a resumable backup is updated once per page instead of once per record;
+  - with equal `ParallelRead` and `ParallelWrite`, or with a state file, readers are connected to
+    writers directly. `BackupHandler.GetMetrics` then reports the records waiting between them in
+    `PipelineReadQueueSize`, and `PipelineWriteQueueSize` is 0;
+  - without compression, data is passed to the storage in blocks of 64 KiB. A file can exceed
+    `FileLimit` by up to 64 KiB more than before, and `BackupStats.BytesWritten` is updated per block;
+  - zstd compresses in the goroutine of the writer when `ParallelWrite` is at least `GOMAXPROCS`.
+- `compression.NewParallelWriter` and `models.NewAerospikeRecordToken` are added for the above.
 
 ### Removed
 

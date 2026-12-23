@@ -14,6 +14,8 @@
 
 package models
 
+import a "github.com/aerospike/aerospike-client-go/v8"
+
 type Sizer interface {
 	GetSize() uint64
 }
@@ -52,6 +54,22 @@ func NewRecordToken(r *Record, size uint64, filter *PartitionFilterSerialized) *
 		Size:   size,
 		Filter: filter,
 	}
+}
+
+// NewAerospikeRecordToken returns a record token for a record read from Aerospike.
+// The token and its Record are allocated together, as this runs for every record.
+func NewAerospikeRecordToken(r *a.Record, filter *PartitionFilterSerialized) *Token {
+	t := &struct {
+		token  Token
+		record Record
+	}{}
+
+	t.record.Record = r
+	t.token.Record = &t.record
+	t.token.Type = TokenTypeRecord
+	t.token.Filter = filter
+
+	return &t.token
 }
 
 // NewSIndexToken creates a new token with the given secondary index.

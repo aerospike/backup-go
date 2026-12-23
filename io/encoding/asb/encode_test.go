@@ -1688,3 +1688,53 @@ func base64Encode(v []byte) []byte {
 	// Return a slice that references the pooled buffer
 	return buf
 }
+
+// Parallel file writers share one Encoder, so run it with -race.
+func TestEncoder_ConcurrentMixedSets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workers = 8
+		records = 2_000
+	)
+
+	sets := []string{"set0", "set 1", "", "set3"}
+	tokens := make([]*models.Token, len(sets))
+	expected := make([]string, len(sets))
+
+	for i, set := range sets {
+		key, aErr := a.NewKey("test", set, i)
+		require.NoError(t, aErr)
+
+		tokens[i] = models.NewAerospikeRecordToken(&a.Record{Key: key, Bins: a.BinMap{"bin": i}}, nil)
+
+		// A new encoder with no caches is the reference.
+		line, err := newEncoderWithCache(false, false).EncodeToken(tokens[i], nil)
+		require.NoError(t, err)
+
+		expected[i] = string(line)
+	}
+
+	encoder := NewEncoder(testEncoderConfig)
+
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			var buf []byte
+
+			for i := range records {
+				n := (worker + i) % len(sets)
+
+				var err error
+
+				buf, err = encoder.EncodeToken(tokens[n], buf[:0])
+				if err != nil || string(buf) != expected[n] {
+					t.Errorf("worker %d: got %q, error %v, want %q", worker, buf, err, expected[n])
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+}

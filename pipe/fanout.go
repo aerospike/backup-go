@@ -62,25 +62,33 @@ func NewFanout(
 		strategy: strategy,
 	}
 
-	// Validations.
-	if len(f.Outputs) == 0 {
-		return nil, fmt.Errorf("%w: no outputs provided", errclass.ErrInvalidConfig)
-	}
-
-	if len(f.Inputs) == 0 {
-		return nil, fmt.Errorf("%w: no inputs provided", errclass.ErrInvalidConfig)
-	}
-
-	if f.strategy == Fixed && len(f.Inputs) != len(f.Outputs) {
-		return nil, fmt.Errorf("%w: invalid inputs %d and outputs %d number for Fixed strategy", errclass.ErrInvalidConfig,
-			len(f.Inputs), len(f.Outputs))
-	}
-
-	if f.strategy != Fixed && f.strategy != RoundRobin {
-		return nil, fmt.Errorf("%w: unsupported fanout strategy: %d", errclass.ErrUnsupported, f.strategy)
+	if err := validateFanout(len(f.Inputs), len(f.Outputs), f.strategy); err != nil {
+		return nil, err
 	}
 
 	return f, nil
+}
+
+// validateFanout checks that the strategy can route the number of inputs to the number of outputs.
+func validateFanout(inputs, outputs int, strategy FanoutStrategy) error {
+	if outputs == 0 {
+		return fmt.Errorf("%w: no outputs provided", errclass.ErrInvalidConfig)
+	}
+
+	if inputs == 0 {
+		return fmt.Errorf("%w: no inputs provided", errclass.ErrInvalidConfig)
+	}
+
+	if strategy == Fixed && inputs != outputs {
+		return fmt.Errorf("%w: invalid inputs %d and outputs %d number for Fixed strategy", errclass.ErrInvalidConfig,
+			inputs, outputs)
+	}
+
+	if strategy != Fixed && strategy != RoundRobin {
+		return fmt.Errorf("%w: unsupported fanout strategy: %d", errclass.ErrUnsupported, strategy)
+	}
+
+	return nil
 }
 
 // Run starts routing messages in separate goroutines based on the defined fanout strategy.

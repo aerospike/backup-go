@@ -54,7 +54,6 @@ type Encoder struct {
 	recordSet        recentLine
 	firstFileWritten atomic.Bool
 	id               atomic.Int64
-	mu               sync.Mutex
 
 	// cacheLine enables recentLine caching for namespace/set metadata lines.
 	// cacheGen enables precomputed generation, bin-count, and never-expire void-time lines.
@@ -147,9 +146,6 @@ func (e *Encoder) appendRecord(dst []byte, r *models.Record) ([]byte, error) {
 }
 
 func (e *Encoder) appendRecordKey(dst []byte, key *a.Key) ([]byte, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if userKey := key.Value(); userKey != nil {
 		var err error
 
@@ -471,25 +467,35 @@ func appendBinCountLine(dst []byte, binCount uint32, cache bool) []byte {
 	return append(dst, '\n')
 }
 
+// recentLine caches the first metadata line it sees. Parallel writers share it,
+// so the line is immutable once published and reading it takes no lock.
+// Lines with other values are encoded directly: replacing the cached line would
+// allocate and make writers invalidate each other's cache on mixed sets.
 type recentLine struct {
+	cached atomic.Pointer[metadataLine]
+}
+
+type metadataLine struct {
 	value string
 	line  []byte
 }
 
-// recentLine caches the most recently used metadata line for sequential records.
 func (c *recentLine) appendLine(dst, prefix []byte, value string, cache bool) []byte {
 	if !cache {
 		return appendMetadataLine(dst, prefix, value)
 	}
 
-	if c.value == value {
-		return append(dst, c.line...)
+	cached := c.cached.Load()
+	if cached == nil {
+		cached = &metadataLine{value: value, line: appendMetadataLine(nil, prefix, value)}
+		c.cached.CompareAndSwap(nil, cached)
 	}
 
-	c.value = value
-	c.line = appendMetadataLine(c.line[:0], prefix, value)
+	if cached.value == value {
+		return append(dst, cached.line...)
+	}
 
-	return append(dst, c.line...)
+	return appendMetadataLine(dst, prefix, value)
 }
 
 func appendMetadataLine(dst, prefix []byte, value string) []byte {

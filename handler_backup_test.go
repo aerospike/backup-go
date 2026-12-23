@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -212,4 +213,48 @@ func TestNewBackupHandler_VectorDataTypeCheckFails(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errVersion)
 	require.Nil(t, handler)
+}
+
+// TestNewBackupHandler_RecordsVersion checks that the ASB version of records files is
+// raised only for a cluster with vector support: older releases of the library can
+// restore version 3.1, but not 3.4.
+func TestNewBackupHandler_RecordsVersion(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		want           string
+		supportsVector bool
+	}{
+		{name: "no vector support", supportsVector: false, want: "Version 3.1\n"},
+		{name: "vector support", supportsVector: true, want: "Version 3.4\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mockInfoGetter := mocks.NewMockClusterInfo(t)
+			mockInfoGetter.EXPECT().SupportsVectorDataType(mock.Anything).Return(tt.supportsVector, nil).Once()
+
+			cfg := NewDefaultBackupConfig()
+			cfg.NoIndexes = true
+
+			handler, err := newBackupHandler(
+				t.Context(),
+				cfg,
+				mocks.NewMockAerospikeClient(t),
+				slog.New(slog.DiscardHandler),
+				nil, // writer
+				nil, // reader
+				nil, // scanLimiter
+				mockInfoGetter,
+			)
+			require.NoError(t, err)
+			t.Cleanup(handler.cancel)
+
+			header := string(handler.encoder.GetHeader(true))
+			require.True(t, strings.HasPrefix(header, tt.want), "unexpected header %q", header)
+		})
+	}
 }

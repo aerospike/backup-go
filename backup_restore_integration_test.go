@@ -579,12 +579,16 @@ func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec,
 }
 
 // dtRequireRecordsHeader asserts that every backup file in the directory starts
-// with the ASB version that matches the cluster.
+// with the ASB version that matches the cluster. One node with vector support is
+// enough to raise the version, while writing vectors needs all of them, see
+// dtClusterSupportsVector.
 func dtRequireRecordsHeader(t *testing.T, client *a.Client, directory string) {
 	t.Helper()
 
 	want := dtRecordsHeaderDefault
-	if dtClusterSupportsVector(client) {
+	if slices.ContainsFunc(client.GetNodes(), func(node *a.Node) bool {
+		return node.IsActive() && node.SupportsVector()
+	}) {
 		want = dtRecordsHeaderVector
 	}
 

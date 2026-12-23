@@ -15,7 +15,9 @@
 package asb
 
 import (
+	"bytes"
 	"fmt"
+	"sync"
 	"testing"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
@@ -81,6 +83,93 @@ func TestAppendVectorBinReusesBuffers(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, want, got, "dims=%d", dims)
 			}
+		})
+	}
+}
+
+// TestAppendVectorBinConcurrent shares one encoder between goroutines, as parallel
+// writers do. A serialization buffer shared by mistake would mix their vectors.
+func TestAppendVectorBinConcurrent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		binName    = "vec"
+		goroutines = 16
+		iterations = 200
+	)
+
+	encoder := NewEncoder(NewEncoderConfig("test", false, true, models.SIndexInfo{}))
+	errCh := make(chan error, goroutines)
+
+	var wg sync.WaitGroup
+
+	for i := range goroutines {
+		vector := newTestVectorDims(t, 1000+i)
+		encoded := base64.StdEncoding.EncodeToString(vector.Bytes())
+		want := fmt.Appendf(nil, "- V %s %d %s\n", binName, len(encoded), encoded)
+
+		wg.Go(func() {
+			var (
+				number [32]byte
+				got    []byte
+			)
+
+			for range iterations {
+				var err error
+
+				got, err = encoder.appendVectorBin(got[:0], binName, vector, &number)
+				if err != nil {
+					errCh <- err
+					return
+				}
+
+				if !bytes.Equal(want, got) {
+					errCh <- fmt.Errorf("goroutine %d got another vector", i)
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+}
+
+// TestAppendVectorBinAllocs checks that encoding a vector produces no garbage.
+// It is not parallel, because AllocsPerRun counts the allocations of the process.
+func TestAppendVectorBinAllocs(t *testing.T) {
+	vector := newTestVectorDims(t, 1536)
+
+	tests := []struct {
+		name    string
+		compact bool
+	}{
+		{name: "base64", compact: false},
+		{name: "compact", compact: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoder := NewEncoder(NewEncoderConfig("test", tt.compact, true, models.SIndexInfo{}))
+			dst := make([]byte, 0, 2*len(vector.Bytes()))
+
+			var (
+				number [32]byte
+				err    error
+			)
+
+			// The race detector makes sync.Pool drop some buffers, so the average
+			// is taken over many runs: AllocsPerRun rounds it down.
+			allocs := testing.AllocsPerRun(1000, func() {
+				_, err = encoder.appendVectorBin(dst, "vec", vector, &number)
+			})
+
+			require.NoError(t, err)
+			assert.Zero(t, allocs)
 		})
 	}
 }

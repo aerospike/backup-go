@@ -33,6 +33,16 @@ type versionRange struct {
 	highest infomodels.AerospikeVersion
 }
 
+// supportsBatchWrite reports whether every active node supports batch writes.
+func (r versionRange) supportsBatchWrite() bool {
+	return r.lowest.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsBatchWrites)
+}
+
+// supportsVectorDataType reports whether at least one active node supports vectors.
+func (r versionRange) supportsVectorDataType() bool {
+	return r.highest.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsVectorDataType)
+}
+
 // GetVersion returns the lowest version among the active nodes of the cluster.
 func (ic *Client) GetVersion(ctx context.Context) (infomodels.AerospikeVersion, error) {
 	versions, err := ic.getVersionRange(ctx)
@@ -143,12 +153,12 @@ func (ic *Client) GetUDFs(ctx context.Context) ([]*models.UDF, error) {
 
 // SupportsBatchWrite reports whether the cluster version supports batch writes.
 func (ic *Client) SupportsBatchWrite(ctx context.Context) (bool, error) {
-	v, err := ic.GetVersion(ctx)
+	versions, err := ic.getVersionRange(ctx)
 	if err != nil {
 		return false, fmt.Errorf("failed to get aerospike version: %w", err)
 	}
 
-	return v.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsBatchWrites), nil
+	return versions.supportsBatchWrite(), nil
 }
 
 // SupportsVectorDataType reports whether at least one active node supports the vector
@@ -160,7 +170,7 @@ func (ic *Client) SupportsVectorDataType(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("failed to get aerospike version: %w", err)
 	}
 
-	return versions.highest.IsGreaterOrEqual(infomodels.AerospikeVersionSupportsVectorDataType), nil
+	return versions.supportsVectorDataType(), nil
 }
 
 // GetRecordCount counts number of records in given namespace and sets.

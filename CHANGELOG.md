@@ -152,6 +152,9 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
   `compact`. With `true`, records files are written with the ASB version 3.4. (BKRS-505)
 - **Breaking.** `ClusterInfo`, and so `InfoGetter`, has a new method `SupportsVectorDataType`.
   Custom implementations must add it. (BKRS-505)
+- `GetVersion` of `ClusterInfo` and `asinfo.Client` returns the lowest version among the active
+  nodes only, and fails if no node is active. It used to ask inactive nodes too. This also applies
+  to `SupportsBatchWrite` and to creating a client. (BKRS-505)
 - A cold restore is started by `StartRestore` alone: the server gates and prepares the namespace
   on every node and starts the restore once every node is READY. (BKRS-494)
 - `RequestCommon.Storage` is a `StorageType` instead of a `string`. (BKRS-494)

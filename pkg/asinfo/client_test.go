@@ -4339,6 +4339,52 @@ func TestNodesVersionRange(t *testing.T) {
 	}
 }
 
+// TestVersionRangeSupports checks which end of the version range each feature uses:
+// batch writes need every node, reading vectors needs only one.
+func TestVersionRangeSupports(t *testing.T) {
+	t.Parallel()
+
+	v570 := infomodels.AerospikeVersion{Major: 5, Minor: 7, Patch: 0}
+	v600 := infomodels.AerospikeVersion{Major: 6, Minor: 0, Patch: 0}
+	v820 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 0}
+	v821 := infomodels.AerospikeVersion{Major: 8, Minor: 2, Patch: 1}
+
+	tests := []struct {
+		name           string
+		give           versionRange
+		wantBatchWrite bool
+		wantVector     bool
+	}{
+		{name: "old cluster", give: versionRange{lowest: v570, highest: v570}},
+		{name: "mixed for batch writes", give: versionRange{lowest: v570, highest: v600}},
+		{
+			name:           "last version without vectors",
+			give:           versionRange{lowest: v820, highest: v820},
+			wantBatchWrite: true,
+		},
+		{
+			name:           "mixed for vectors",
+			give:           versionRange{lowest: v820, highest: v821},
+			wantBatchWrite: true,
+			wantVector:     true,
+		},
+		{
+			name:       "mixed for both",
+			give:       versionRange{lowest: v570, highest: v821},
+			wantVector: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantBatchWrite, tt.give.supportsBatchWrite())
+			assert.Equal(t, tt.wantVector, tt.give.supportsVectorDataType())
+		})
+	}
+}
+
 func TestResultCode(t *testing.T) {
 	t.Parallel()
 

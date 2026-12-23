@@ -1569,3 +1569,49 @@ func base64Encode(v []byte) []byte {
 	// Return a slice that references the pooled buffer
 	return buf
 }
+
+func TestAppendRawBlobBinLanguageTypes(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("hello")
+	b64Data := base64.StdEncoding.EncodeToString(data)
+
+	tests := []struct {
+		name         string
+		typeChar     string
+		particleType int
+	}{
+		{name: "java", typeChar: "J", particleType: particleTypeJavaBlob},
+		{name: "csharp", typeChar: "C", particleType: particleTypeCSharpBlob},
+		{name: "python", typeChar: "P", particleType: particleTypePythonBlob},
+		{name: "ruby", typeChar: "R", particleType: particleTypeRubyBlob},
+		{name: "erlang", typeChar: "E", particleType: particleTypeErlangBlob},
+	}
+
+	for _, tt := range tests {
+		for _, compact := range []bool{false, true} {
+			want := fmt.Sprintf("- %s binName %d %s\n", tt.typeChar, len(b64Data), b64Data)
+			if compact {
+				want = fmt.Sprintf("- %s! binName %d %s\n", tt.typeChar, len(data), data)
+			}
+
+			t.Run(fmt.Sprintf("%s compact=%t", tt.name, compact), func(t *testing.T) {
+				t.Parallel()
+
+				encoder := NewEncoder(NewEncoderConfig("test", compact, models.SIndexInfo{}))
+				value := &a.RawBlobValue{ParticleType: tt.particleType, Data: data}
+
+				var number [32]byte
+
+				got, err := encoder.appendRawBlobBin(nil, "binName", value, &number)
+				if err != nil {
+					t.Fatalf("appendRawBlobBin() error = %v", err)
+				}
+
+				if string(got) != want {
+					t.Errorf("appendRawBlobBin() = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}

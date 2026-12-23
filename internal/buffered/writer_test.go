@@ -28,6 +28,7 @@ type sink struct {
 	writes   int
 	closed   int
 	writeErr error
+	closeErr error
 }
 
 func (s *sink) Write(p []byte) (int, error) {
@@ -41,14 +42,16 @@ func (s *sink) Write(p []byte) (int, error) {
 
 func (s *sink) Close() error {
 	s.closed++
-	return nil
+	return s.closeErr
 }
 
 func TestWriter_CoalescesWritesAndKeepsData(t *testing.T) {
 	t.Parallel()
 
+	const bufferSize = 64 * 1024
+
 	s := &sink{}
-	w := NewWriter(s)
+	w := NewWriter(s, bufferSize)
 
 	var expected []byte
 
@@ -71,11 +74,24 @@ func TestWriter_CloseReportsFlushErrorAndClosesWriter(t *testing.T) {
 	t.Parallel()
 
 	s := &sink{writeErr: errTest}
-	w := NewWriter(s)
+	w := NewWriter(s, 1024)
 
-	_, err := w.Write([]byte("data"))
+	_, err := w.WriteString("data")
 	require.NoError(t, err)
 
 	require.ErrorIs(t, w.Close(), errTest)
 	require.Equal(t, 1, s.closed)
+}
+
+func TestWriter_CloseReportsCloseError(t *testing.T) {
+	t.Parallel()
+
+	s := &sink{closeErr: errTest}
+	w := NewWriter(s, 1024)
+
+	_, err := w.WriteString("data")
+	require.NoError(t, err)
+
+	require.ErrorIs(t, w.Close(), errTest)
+	require.Equal(t, "data", s.String())
 }

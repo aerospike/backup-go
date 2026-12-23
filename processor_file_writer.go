@@ -21,8 +21,8 @@ import (
 	"log/slog"
 	"sync/atomic"
 
+	"github.com/aerospike/backup-go/internal/buffered"
 	"github.com/aerospike/backup-go/internal/metrics"
-	"github.com/aerospike/backup-go/io/buffered"
 	"github.com/aerospike/backup-go/io/compression"
 	"github.com/aerospike/backup-go/io/counter"
 	"github.com/aerospike/backup-go/io/encryption"
@@ -36,6 +36,9 @@ const (
 	metadataFileNamePrefix = "metadata_"
 	// metadataFileID is used to identify metadata file writer.
 	metadataFileID = -1
+	// writeBufferSize is the size of blocks in which uncompressed data is passed to the storage writer.
+	// It is big enough to make the cost of a write per record negligible.
+	writeBufferSize = 64 * 1024
 )
 
 // fileWriterProcessor configures and creates file writers pipelines.
@@ -273,7 +276,7 @@ func newCompressionWriter(
 	policy *CompressionPolicy, writer io.WriteCloser, parallel int,
 ) (io.WriteCloser, error) {
 	if policy == nil || policy.Mode == CompressNone {
-		return buffered.NewWriter(writer), nil
+		return buffered.NewWriter(writer, writeBufferSize), nil
 	}
 
 	if policy.Mode == CompressZSTD {

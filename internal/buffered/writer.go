@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package buffered coalesces small writes, such as one encoded record each.
+// Package buffered adds Close to the buffered writer of the standard library.
 package buffered
 
 import (
@@ -22,35 +22,27 @@ import (
 	"io"
 )
 
-// bufferSize is big enough to make the cost of a write per record negligible.
-const bufferSize = 64 * 1024
-
-// Writer passes data to the underlying writer in large portions.
+// Writer is a bufio.Writer that can be closed, as bufio.Writer has no Close method.
 // Data is guaranteed to reach the underlying writer only after Close.
 type Writer struct {
-	buf    *bufio.Writer
-	writer io.WriteCloser
+	*bufio.Writer
+	closer io.Closer
 }
 
-// NewWriter returns a new buffered Writer.
-func NewWriter(w io.WriteCloser) *Writer {
+// NewWriter returns a Writer that passes data to w in blocks of size bytes.
+func NewWriter(w io.WriteCloser, size int) *Writer {
 	return &Writer{
-		buf:    bufio.NewWriterSize(w, bufferSize),
-		writer: w,
+		Writer: bufio.NewWriterSize(w, size),
+		closer: w,
 	}
-}
-
-// Write buffers p. An error of the underlying writer can be returned by a later Write or by Close.
-func (w *Writer) Write(p []byte) (int, error) {
-	return w.buf.Write(p)
 }
 
 // Close flushes the buffer and closes the underlying writer, even if the flush failed.
 func (w *Writer) Close() error {
 	var flushErr error
-	if err := w.buf.Flush(); err != nil {
+	if err := w.Flush(); err != nil {
 		flushErr = fmt.Errorf("failed to flush buffer: %w", err)
 	}
 
-	return errors.Join(flushErr, w.writer.Close())
+	return errors.Join(flushErr, w.closer.Close())
 }

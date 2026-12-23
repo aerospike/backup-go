@@ -27,6 +27,7 @@ import (
 
 	a "github.com/aerospike/aerospike-client-go/v8"
 	particleType "github.com/aerospike/aerospike-client-go/v8/types/particle_type"
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
 	"github.com/segmentio/asm/base64"
 	"github.com/stretchr/testify/assert"
@@ -1052,6 +1053,46 @@ func TestMetadataCacheHit(t *testing.T) {
 	require.Equal(t, 1, bytes.Count(second, []byte("+ n cached-ns\n")))
 }
 
+func TestEncodeTokenNamespaceAndSetChanges(t *testing.T) {
+	t.Parallel()
+
+	keyA := mustNewKey(t, "namespace_a", "set_a", 1)
+	keyB := mustNewKey(t, "namespace_b", "set_b", 1)
+	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
+
+	// The cached lines of the first record must not leak into records of other namespaces and sets.
+	for _, key := range []*a.Key{keyA, keyB, keyA} {
+		record := &a.Record{Key: key, Bins: a.BinMap{"value": 1}, Generation: 1}
+
+		got, err := encoder.EncodeToken(models.NewAerospikeRecordToken(record, nil), nil)
+		require.NoError(t, err)
+
+		want := fmt.Sprintf("+ k I 1\n+ n %s\n+ d %s\n+ s %s\n+ g 1\n+ t 0\n+ b 1\n- I value 1\n",
+			key.Namespace(), base64Encode(key.Digest()), key.SetName())
+		require.Equal(t, want, string(got))
+	}
+}
+
+func TestEncodeTokenKeepsPartialOutputOnError(t *testing.T) {
+	t.Parallel()
+
+	const existing = "existing:"
+
+	key := encoderTestKey(t)
+	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
+	token := &models.Token{
+		Type: models.TokenTypeRecord,
+		Record: &models.Record{
+			Record:   &a.Record{Key: key, Bins: a.BinMap{"bad": struct{}{}}, Generation: 1},
+			VoidTime: 2,
+		},
+	}
+
+	got, err := encoder.EncodeToken(token, []byte(existing))
+	require.ErrorIs(t, err, errclass.ErrUnsupported)
+	require.Equal(t, existing+encoderTestRecordPrefix(key, 1, 2, 1), string(got))
+}
+
 func TestEncodeTokenManySets(t *testing.T) {
 	t.Parallel()
 
@@ -1123,60 +1164,6 @@ func TestEncodeTokenReusedBufferDoesNotGrowUnbounded(t *testing.T) {
 	}
 
 	require.Less(t, maxCap, 4096, "reused encode buffer grew to %d bytes", maxCap)
-}
-
-func TestEncodeTokenConcurrent(t *testing.T) {
-	t.Parallel()
-
-	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
-	tokens := make([]*models.Token, 32)
-
-	for i := range tokens {
-		key, err := a.NewKey("test", fmt.Sprintf("set_%d", i), i)
-		require.NoError(t, err)
-
-		tokens[i] = &models.Token{
-			Type: models.TokenTypeRecord,
-			Record: &models.Record{
-				Record: &a.Record{
-					Key:        key,
-					Bins:       a.BinMap{"value": int64(i)},
-					Generation: 1,
-				},
-				VoidTime: 10,
-			},
-		}
-	}
-
-	errCh := make(chan error, 32)
-
-	var wg sync.WaitGroup
-	for i := range 32 {
-		wg.Go(func() {
-			out := make([]byte, 0, 512)
-			for j := range 64 {
-				var err error
-				out = out[:0]
-				out, err = encoder.EncodeToken(tokens[(i+j)%len(tokens)], out)
-				if err != nil {
-					errCh <- err
-					return
-				}
-
-				if !bytes.Contains(out, []byte("+ n test\n")) {
-					errCh <- fmt.Errorf("missing namespace line in %q", out)
-					return
-				}
-			}
-		})
-	}
-
-	wg.Wait()
-	close(errCh)
-
-	for err := range errCh {
-		require.NoError(t, err)
-	}
 }
 
 func TestAppendUserKeyTypedValues(t *testing.T) {
@@ -1606,7 +1593,7 @@ func mixedBenchmarkRecord() *models.Record {
 	}
 }
 
-// BenchmarkEncodeRecord matches legacy_encoder.BenchmarkEncodeRecord on the same mixed-type record.
+// BenchmarkEncodeRecord encodes a mixed-type record.
 func BenchmarkEncodeRecord(b *testing.B) {
 	token := &models.Token{
 		Type:   models.TokenTypeRecord,

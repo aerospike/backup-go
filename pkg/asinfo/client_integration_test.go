@@ -292,22 +292,25 @@ func TestClient_SupportsFeature(t *testing.T) {
 
 	ctx := t.Context()
 
-	version, err := ic.GetVersion(ctx)
+	versions, err := ic.getVersionRange(ctx)
 	require.NoError(t, err)
 
 	tests := []struct {
 		name       string
 		check      func(context.Context) (bool, error)
+		version    infomodels.AerospikeVersion
 		minVersion infomodels.AerospikeVersion
 	}{
 		{
 			name:       "batch write",
 			check:      ic.SupportsBatchWrite,
+			version:    versions.lowest,
 			minVersion: infomodels.AerospikeVersionSupportsBatchWrites,
 		},
 		{
 			name:       "vector data type",
 			check:      ic.SupportsVectorDataType,
+			version:    versions.highest,
 			minVersion: infomodels.AerospikeVersionSupportsVectorDataType,
 		},
 	}
@@ -318,7 +321,7 @@ func TestClient_SupportsFeature(t *testing.T) {
 
 			got, err := tt.check(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, version.IsGreaterOrEqual(tt.minVersion), got)
+			require.Equal(t, tt.version.IsGreaterOrEqual(tt.minVersion), got)
 		})
 	}
 }

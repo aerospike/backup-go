@@ -17,12 +17,12 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 
 ### Added
 
-- Backup and restore of the vector data type. A records file backed up from a cluster that
-  supports vectors (Aerospike 8.2.1 and later) has the ASB version 3.4, whether or not it holds
-  vector bins. Earlier releases of the library cannot restore such files, they fail with
+- Backup and restore of the vector data type. A records file backed up from a cluster where
+  at least one node supports vectors (Aerospike 8.2.1 and later) has the ASB version 3.4, whether
+  or not it holds vector bins. Earlier releases of the library cannot restore such files, they fail with
   `ErrUnsupported`. (BKRS-505)
 - `ClusterInfo.SupportsVectorDataType` and `asinfo.Client.SupportsVectorDataType` report whether
-  the cluster version supports the vector data type. (BKRS-505)
+  at least one active node supports the vector data type. (BKRS-505)
 - `RequestBackup.NoConfig` sends `no-config`, which stops the nodes from uploading their config
   file with the backup. (BKRS-494)
 - `RequestRestore.HydrateReplica` sends `hydrate-replica` with the restore command. Only the

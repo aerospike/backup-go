@@ -54,20 +54,12 @@ type Encoder struct {
 	recordSet        recentLine
 	firstFileWritten atomic.Bool
 	id               atomic.Int64
-
-	// cacheLine enables recentLine caching for namespace/set metadata lines.
-	// cacheGen enables precomputed generation, bin-count, and never-expire void-time lines.
-	// Both default to true; see BenchmarkEncoderCache in encode_test.go.
-	cacheLine bool
-	cacheGen  bool
 }
 
 // NewEncoder creates a new Encoder.
 func NewEncoder(cfg *EncoderConfig) *Encoder {
 	return &Encoder{
-		config:    cfg,
-		cacheLine: true,
-		cacheGen:  true,
+		config: cfg,
 	}
 }
 
@@ -131,9 +123,9 @@ func (e *Encoder) appendRecord(dst []byte, r *models.Record) ([]byte, error) {
 	}
 
 	var number [32]byte
-	dst = appendGenerationLine(dst, r.Generation, e.cacheGen)
-	dst = appendVoidTimeLine(dst, r.VoidTime, e.cacheGen, number[:0])
-	dst = appendBinCountLine(dst, uint32(len(r.Bins)), e.cacheGen)
+	dst = appendGenerationLine(dst, r.Generation)
+	dst = appendVoidTimeLine(dst, r.VoidTime, number[:0])
+	dst = appendBinCountLine(dst, uint32(len(r.Bins)))
 
 	for name, value := range r.Bins {
 		dst, err = e.appendRecordBin(dst, name, value, &number)
@@ -155,14 +147,14 @@ func (e *Encoder) appendRecordKey(dst []byte, key *a.Key) ([]byte, error) {
 		}
 	}
 
-	dst = e.recordNamespace.appendLine(dst, namespacePrefix, key.Namespace(), e.cacheLine)
+	dst = e.recordNamespace.appendLine(dst, namespacePrefix, key.Namespace())
 
 	dst = append(dst, digestPrefix...)
 	dst = appendBase64(dst, key.Digest())
 	dst = append(dst, '\n')
 
 	if set := key.SetName(); set != "" {
-		dst = e.recordSet.appendLine(dst, setPrefix, set, e.cacheLine)
+		dst = e.recordSet.appendLine(dst, setPrefix, set)
 	}
 
 	return dst, nil
@@ -430,8 +422,8 @@ func appendBase64(dst, value []byte) []byte {
 	return dst
 }
 
-func appendVoidTimeLine(dst []byte, voidTime int64, cache bool, buf []byte) []byte {
-	if cache && voidTime == models.VoidTimeNeverExpire {
+func appendVoidTimeLine(dst []byte, voidTime int64, buf []byte) []byte {
+	if voidTime == models.VoidTimeNeverExpire {
 		return append(dst, voidTimeNeverLine...)
 	}
 
@@ -441,8 +433,8 @@ func appendVoidTimeLine(dst []byte, voidTime int64, cache bool, buf []byte) []by
 	return append(dst, '\n')
 }
 
-func appendGenerationLine(dst []byte, generation uint32, cache bool) []byte {
-	if cache && generation <= maxPrecomputedHeaderUint {
+func appendGenerationLine(dst []byte, generation uint32) []byte {
+	if generation <= maxPrecomputedHeaderUint {
 		return append(dst, generationLines[generation]...)
 	}
 
@@ -454,8 +446,8 @@ func appendGenerationLine(dst []byte, generation uint32, cache bool) []byte {
 	return append(dst, '\n')
 }
 
-func appendBinCountLine(dst []byte, binCount uint32, cache bool) []byte {
-	if cache && binCount <= maxPrecomputedHeaderUint {
+func appendBinCountLine(dst []byte, binCount uint32) []byte {
+	if binCount <= maxPrecomputedHeaderUint {
 		return append(dst, binCountLines[binCount]...)
 	}
 
@@ -480,11 +472,7 @@ type metadataLine struct {
 	line  []byte
 }
 
-func (c *recentLine) appendLine(dst, prefix []byte, value string, cache bool) []byte {
-	if !cache {
-		return appendMetadataLine(dst, prefix, value)
-	}
-
+func (c *recentLine) appendLine(dst, prefix []byte, value string) []byte {
 	cached := c.cached.Load()
 	if cached == nil {
 		cached = &metadataLine{value: value, line: appendMetadataLine(nil, prefix, value)}

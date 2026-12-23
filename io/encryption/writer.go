@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/aerospike/backup-go/errclass"
 )
@@ -28,6 +29,8 @@ import (
 type writer struct {
 	writer io.WriteCloser
 	stream cipher.Stream
+	// buf holds the encrypted data between writes, so that a write doesn't allocate.
+	buf []byte
 }
 
 // NewWriter returns a new encryption Writer
@@ -65,10 +68,12 @@ func NewWriter(w io.WriteCloser, key []byte) (io.WriteCloser, error) {
 
 // Write writes the data to the writer and encrypts it.
 func (ew *writer) Write(p []byte) (int, error) {
-	encrypted := make([]byte, len(p))
-	ew.stream.XORKeyStream(encrypted, p)
+	// p must not be modified, so it is encrypted into a separate buffer.
+	// The underlying writer must not retain the buffer, see io.Writer.
+	ew.buf = slices.Grow(ew.buf[:0], len(p))[:len(p)]
+	ew.stream.XORKeyStream(ew.buf, p)
 
-	return ew.writer.Write(encrypted)
+	return ew.writer.Write(ew.buf)
 }
 
 // Close closes the writer and returns the error from the underlying writer.

@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 
+	"github.com/aerospike/backup-go/internal/buffered"
 	"github.com/aerospike/backup-go/internal/metrics"
 	"github.com/aerospike/backup-go/io/compression"
 	"github.com/aerospike/backup-go/io/counter"
@@ -35,6 +36,9 @@ const (
 	metadataFileNamePrefix = "metadata_"
 	// metadataFileID is used to identify metadata file writer.
 	metadataFileID = -1
+	// writeBufferSize is the size of blocks in which uncompressed data is passed to the storage writer.
+	// It is big enough to make the cost of a write per record negligible.
+	writeBufferSize = 64 * 1024
 )
 
 // fileWriterProcessor configures and creates file writers pipelines.
@@ -214,7 +218,7 @@ func (fw *fileWriterProcessor) configureWriter(ctx context.Context, n int, sizeC
 	}
 
 	// Apply compression (if it is enabled).
-	compressedWriter, err := newCompressionWriter(fw.compressionPolicy, encryptedWriter)
+	compressedWriter, err := newCompressionWriter(fw.compressionPolicy, encryptedWriter, fw.parallel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set compression: %w", err)
 	}
@@ -266,15 +270,17 @@ func (fw *fileWriterProcessor) isSingleFileBackup() bool {
 }
 
 // newCompressionWriter returns a compression writer for compressing backup.
+// Without compression it returns a buffered writer, so that the writers below it
+// aren't called for every record. The zstd writer has a buffer of its own.
 func newCompressionWriter(
-	policy *CompressionPolicy, writer io.WriteCloser,
+	policy *CompressionPolicy, writer io.WriteCloser, parallel int,
 ) (io.WriteCloser, error) {
 	if policy == nil || policy.Mode == CompressNone {
-		return writer, nil
+		return buffered.NewWriter(writer, writeBufferSize), nil
 	}
 
 	if policy.Mode == CompressZSTD {
-		return compression.NewWriter(writer, policy.Level)
+		return compression.NewParallelWriter(writer, policy.Level, parallel)
 	}
 
 	return nil, fmt.Errorf("%w: unknown compression mode %s", ErrUnsupported, policy.Mode)

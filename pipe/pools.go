@@ -82,6 +82,20 @@ func NewWriterPool(writers []Writer, limiter *bandwidth.Limiter) *Pool {
 	}
 }
 
+// newConnectedWriterPool creates a new pool of Writer chains, where the chain i reads directly from inputs[i].
+func newConnectedWriterPool(writers []Writer, inputs []chan *models.Token, limiter *bandwidth.Limiter) *Pool {
+	chains := make([]*Chain, len(writers))
+
+	for i := range writers {
+		chains[i] = &Chain{routine: newWriterRoutine(writers[i], inputs[i], limiter)}
+	}
+
+	return &Pool{
+		Chains: chains,
+		Inputs: inputs,
+	}
+}
+
 // Close closing channels and cleaning links.
 func (p *Pool) Close() {
 	// Nullify objects, so GC can free this memory.

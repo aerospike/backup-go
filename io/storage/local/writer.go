@@ -15,7 +15,6 @@
 package local
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +25,7 @@ import (
 	"syscall"
 
 	"github.com/aerospike/backup-go/errclass"
+	"github.com/aerospike/backup-go/internal/buffered"
 	"github.com/aerospike/backup-go/io/storage/options"
 )
 
@@ -238,7 +238,7 @@ func (w *Writer) NewWriter(ctx context.Context, filename string) (io.WriteCloser
 				errclass.ErrStorage, filename, w.PathList[0], err)
 		}
 
-		return &bufferedFile{bufio.NewWriterSize(file, w.ChunkSize), file}, nil
+		return buffered.NewWriter(file, w.ChunkSize), nil
 
 	case !w.IsDir && filename != "":
 		// If it is metadata file and we backup to one file.
@@ -255,7 +255,7 @@ func (w *Writer) NewWriter(ctx context.Context, filename string) (io.WriteCloser
 			return nil, fmt.Errorf("%w: failed to open file %s in root %s: %w", errclass.ErrStorage, filename, dir, err)
 		}
 
-		return &bufferedFile{bufio.NewWriterSize(file, w.ChunkSize), file}, nil
+		return buffered.NewWriter(file, w.ChunkSize), nil
 	}
 
 	// If we backup to one file (filename is empty).
@@ -266,7 +266,7 @@ func (w *Writer) NewWriter(ctx context.Context, filename string) (io.WriteCloser
 		return nil, fmt.Errorf("%w: failed to open file %s: %w", errclass.ErrStorage, filePath, err)
 	}
 
-	return &bufferedFile{bufio.NewWriterSize(file, w.ChunkSize), file}, nil
+	return buffered.NewWriter(file, w.ChunkSize), nil
 }
 
 // GetType returns the `localType` type of storage. Used in logging.

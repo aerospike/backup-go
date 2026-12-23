@@ -27,6 +27,7 @@ import (
 
 	a "github.com/aerospike/aerospike-client-go/v8"
 	particleType "github.com/aerospike/aerospike-client-go/v8/types/particle_type"
+	"github.com/aerospike/backup-go/errclass"
 	"github.com/aerospike/backup-go/models"
 	"github.com/segmentio/asm/base64"
 	"github.com/stretchr/testify/assert"
@@ -1052,6 +1053,46 @@ func TestMetadataCacheHit(t *testing.T) {
 	require.Equal(t, 1, bytes.Count(second, []byte("+ n cached-ns\n")))
 }
 
+func TestEncodeTokenNamespaceAndSetChanges(t *testing.T) {
+	t.Parallel()
+
+	keyA := mustNewKey(t, "namespace_a", "set_a", 1)
+	keyB := mustNewKey(t, "namespace_b", "set_b", 1)
+	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
+
+	// The cached lines of the first record must not leak into records of other namespaces and sets.
+	for _, key := range []*a.Key{keyA, keyB, keyA} {
+		record := &a.Record{Key: key, Bins: a.BinMap{"value": 1}, Generation: 1}
+
+		got, err := encoder.EncodeToken(models.NewAerospikeRecordToken(record, nil), nil)
+		require.NoError(t, err)
+
+		want := fmt.Sprintf("+ k I 1\n+ n %s\n+ d %s\n+ s %s\n+ g 1\n+ t 0\n+ b 1\n- I value 1\n",
+			key.Namespace(), base64Encode(key.Digest()), key.SetName())
+		require.Equal(t, want, string(got))
+	}
+}
+
+func TestEncodeTokenKeepsPartialOutputOnError(t *testing.T) {
+	t.Parallel()
+
+	const existing = "existing:"
+
+	key := encoderTestKey(t)
+	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
+	token := &models.Token{
+		Type: models.TokenTypeRecord,
+		Record: &models.Record{
+			Record:   &a.Record{Key: key, Bins: a.BinMap{"bad": struct{}{}}, Generation: 1},
+			VoidTime: 2,
+		},
+	}
+
+	got, err := encoder.EncodeToken(token, []byte(existing))
+	require.ErrorIs(t, err, errclass.ErrUnsupported)
+	require.Equal(t, existing+encoderTestRecordPrefix(key, 1, 2, 1), string(got))
+}
+
 func TestEncodeTokenManySets(t *testing.T) {
 	t.Parallel()
 
@@ -1123,60 +1164,6 @@ func TestEncodeTokenReusedBufferDoesNotGrowUnbounded(t *testing.T) {
 	}
 
 	require.Less(t, maxCap, 4096, "reused encode buffer grew to %d bytes", maxCap)
-}
-
-func TestEncodeTokenConcurrent(t *testing.T) {
-	t.Parallel()
-
-	encoder := NewEncoder(NewEncoderConfig("test", false, false, models.SIndexInfo{}))
-	tokens := make([]*models.Token, 32)
-
-	for i := range tokens {
-		key, err := a.NewKey("test", fmt.Sprintf("set_%d", i), i)
-		require.NoError(t, err)
-
-		tokens[i] = &models.Token{
-			Type: models.TokenTypeRecord,
-			Record: &models.Record{
-				Record: &a.Record{
-					Key:        key,
-					Bins:       a.BinMap{"value": int64(i)},
-					Generation: 1,
-				},
-				VoidTime: 10,
-			},
-		}
-	}
-
-	errCh := make(chan error, 32)
-
-	var wg sync.WaitGroup
-	for i := range 32 {
-		wg.Go(func() {
-			out := make([]byte, 0, 512)
-			for j := range 64 {
-				var err error
-				out = out[:0]
-				out, err = encoder.EncodeToken(tokens[(i+j)%len(tokens)], out)
-				if err != nil {
-					errCh <- err
-					return
-				}
-
-				if !bytes.Contains(out, []byte("+ n test\n")) {
-					errCh <- fmt.Errorf("missing namespace line in %q", out)
-					return
-				}
-			}
-		})
-	}
-
-	wg.Wait()
-	close(errCh)
-
-	for err := range errCh {
-		require.NoError(t, err)
-	}
 }
 
 func TestAppendUserKeyTypedValues(t *testing.T) {
@@ -1305,114 +1292,77 @@ func TestPrecomputedHeaderLines(t *testing.T) {
 	for _, value := range values {
 		t.Run("generation/"+strconv.FormatUint(uint64(value), 10), func(t *testing.T) {
 			want := fmt.Sprintf("+ g %d\n", value)
-			for _, cache := range []bool{false, true} {
-				got := string(appendGenerationLine(nil, value, cache))
-				if got != want {
-					t.Fatalf("appendGenerationLine(%d, cache=%v) = %q, want %q", value, cache, got, want)
-				}
+			got := string(appendGenerationLine(nil, value))
+			if got != want {
+				t.Fatalf("appendGenerationLine(%d) = %q, want %q", value, got, want)
 			}
 		})
 		t.Run("binCount/"+strconv.FormatUint(uint64(value), 10), func(t *testing.T) {
 			want := fmt.Sprintf("+ b %d\n", value)
-			for _, cache := range []bool{false, true} {
-				got := string(appendBinCountLine(nil, value, cache))
-				if got != want {
-					t.Fatalf("appendBinCountLine(%d, cache=%v) = %q, want %q", value, cache, got, want)
-				}
+			got := string(appendBinCountLine(nil, value))
+			if got != want {
+				t.Fatalf("appendBinCountLine(%d) = %q, want %q", value, got, want)
 			}
 		})
 	}
 }
 
-func TestPrecomputedVoidTimeLine(t *testing.T) {
+func TestAppendVoidTimeLine(t *testing.T) {
 	t.Parallel()
 
 	var buf [32]byte
-	want := "+ t 0\n"
 
-	gotCached := string(appendVoidTimeLine(nil, models.VoidTimeNeverExpire, true, buf[:0]))
-	if gotCached != want {
-		t.Fatalf("appendVoidTimeLine(0, cache=true) = %q, want %q", gotCached, want)
-	}
-
-	gotUncached := string(appendVoidTimeLine(nil, models.VoidTimeNeverExpire, false, buf[:0]))
-	if gotUncached != want {
-		t.Fatalf("appendVoidTimeLine(0, cache=false) = %q, want %q", gotUncached, want)
-	}
-
-	for _, voidTime := range []int64{1, 1712345678} {
-		wantLine := fmt.Sprintf("+ t %d\n", voidTime)
-		for _, cache := range []bool{false, true} {
-			got := string(appendVoidTimeLine(nil, voidTime, cache, buf[:0]))
-			if got != wantLine {
-				t.Fatalf("appendVoidTimeLine(%d, cache=%v) = %q, want %q", voidTime, cache, got, wantLine)
-			}
+	for _, voidTime := range []int64{models.VoidTimeNeverExpire, 1, 1712345678} {
+		want := fmt.Sprintf("+ t %d\n", voidTime)
+		got := string(appendVoidTimeLine(nil, voidTime, buf[:0]))
+		if got != want {
+			t.Fatalf("appendVoidTimeLine(%d) = %q, want %q", voidTime, got, want)
 		}
 	}
 }
 
-func BenchmarkPrecomputedGenerationLine(b *testing.B) {
-	for _, cache := range []bool{false, true} {
-		b.Run(fmt.Sprintf("cache=%v", cache), func(b *testing.B) {
-			for _, value := range []uint32{1, 42, 101, 65535} {
-				b.Run(strconv.FormatUint(uint64(value), 10), func(b *testing.B) {
-					dst := make([]byte, 0, 16)
-					b.ReportAllocs()
-					for b.Loop() {
-						dst = dst[:0]
-						dst = appendGenerationLine(dst, value, cache)
-					}
-				})
+func BenchmarkAppendGenerationLine(b *testing.B) {
+	for _, value := range []uint32{1, 42, 101, 65535} {
+		b.Run(strconv.FormatUint(uint64(value), 10), func(b *testing.B) {
+			dst := make([]byte, 0, 16)
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = appendGenerationLine(dst[:0], value)
 			}
 		})
 	}
 }
 
-func BenchmarkPrecomputedBinCountLine(b *testing.B) {
-	for _, cache := range []bool{false, true} {
-		b.Run(fmt.Sprintf("cache=%v", cache), func(b *testing.B) {
-			for _, value := range []uint32{1, 42, 101, 65535} {
-				b.Run(strconv.FormatUint(uint64(value), 10), func(b *testing.B) {
-					dst := make([]byte, 0, 16)
-					b.ReportAllocs()
-					for b.Loop() {
-						dst = dst[:0]
-						dst = appendBinCountLine(dst, value, cache)
-					}
-				})
+func BenchmarkAppendBinCountLine(b *testing.B) {
+	for _, value := range []uint32{1, 42, 101, 65535} {
+		b.Run(strconv.FormatUint(uint64(value), 10), func(b *testing.B) {
+			dst := make([]byte, 0, 16)
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = appendBinCountLine(dst[:0], value)
 			}
 		})
 	}
 }
 
-func newEncoderWithCache(cacheLine, cacheGen bool) *Encoder {
-	encoder := NewEncoder(testEncoderConfig)
-	encoder.cacheLine = cacheLine
-	encoder.cacheGen = cacheGen
-
-	return encoder
-}
-
-func cacheBenchmarkRecord(key *a.Key, generation uint32, voidTime int64) *models.Record {
-	return &models.Record{
-		Record: &a.Record{
-			Key:        key,
-			Bins:       a.BinMap{"bin1": int64(42), "bin2": "hello", "bin3": true},
-			Generation: generation,
-		},
-		VoidTime: voidTime,
-	}
-}
-
-func cacheBenchmarkToken(key *a.Key, generation uint32, voidTime int64) *models.Token {
+func metadataBenchmarkToken(key *a.Key, generation uint32, voidTime int64) *models.Token {
 	return &models.Token{
-		Type:   models.TokenTypeRecord,
-		Record: cacheBenchmarkRecord(key, generation, voidTime),
+		Type: models.TokenTypeRecord,
+		Record: &models.Record{
+			Record: &a.Record{
+				Key:        key,
+				Bins:       a.BinMap{"bin1": int64(42), "bin2": "hello", "bin3": true},
+				Generation: generation,
+			},
+			VoidTime: voidTime,
+		},
 	}
 }
 
-// BenchmarkEncoderCache compares EncodeToken throughput for all cacheLine/cacheGen combinations.
-func BenchmarkEncoderCache(b *testing.B) {
+// BenchmarkEncodeTokenMetadata encodes small records, where metadata lines take most of the time.
+func BenchmarkEncodeTokenMetadata(b *testing.B) {
+	const voidTime = 1712345678
+
 	key, err := a.NewKey("test", "demo", "benchmark-key")
 	require.NoError(b, err)
 
@@ -1422,154 +1372,42 @@ func BenchmarkEncoderCache(b *testing.B) {
 	keyB, err := a.NewKey("namespace_b", "set_b", "key")
 	require.NoError(b, err)
 
-	sameRecord := cacheBenchmarkToken(key, 42, 1712345678)
-	alternatingTokens := []*models.Token{
-		cacheBenchmarkToken(keyA, 1, 1712345678),
-		cacheBenchmarkToken(keyB, 2, 1712345678),
+	varyingGeneration := make([]*models.Token, 50)
+	for i := range varyingGeneration {
+		varyingGeneration[i] = metadataBenchmarkToken(key, uint32(i+1), voidTime)
 	}
 
-	varyingGenTokens := make([]*models.Token, 50)
-	for i := range varyingGenTokens {
-		varyingGenTokens[i] = cacheBenchmarkToken(key, uint32(i+1), 1712345678)
+	benchmarks := []struct {
+		name   string
+		tokens []*models.Token
+	}{
+		{name: "SameRecord", tokens: []*models.Token{metadataBenchmarkToken(key, 42, voidTime)}},
+		{name: "AlternatingMetadata", tokens: []*models.Token{
+			metadataBenchmarkToken(keyA, 1, voidTime),
+			metadataBenchmarkToken(keyB, 2, voidTime),
+		}},
+		{name: "VaryingGeneration", tokens: varyingGeneration},
+		{name: "HighGeneration", tokens: []*models.Token{metadataBenchmarkToken(key, 5000, voidTime)}},
+		{name: "NeverExpire", tokens: []*models.Token{metadataBenchmarkToken(key, 42, models.VoidTimeNeverExpire)}},
 	}
 
-	highGenRecord := cacheBenchmarkToken(key, 5000, 1712345678)
+	for _, bm := range benchmarks {
+		b.Run(bm.name, func(b *testing.B) {
+			encoder := NewEncoder(testEncoderConfig)
+			out := make([]byte, 0, 4096)
+			i := 0
 
-	warmOut, warmErr := newEncoderWithCache(false, false).EncodeToken(sameRecord, nil)
-	require.NoError(b, warmErr)
-	b.SetBytes(int64(len(warmOut)))
-
-	type cacheConfig struct {
-		name      string
-		cacheLine bool
-		cacheGen  bool
-	}
-
-	cacheConfigs := []cacheConfig{
-		{name: "NoCache", cacheLine: false, cacheGen: false},
-		{name: "CacheLine", cacheLine: true, cacheGen: false},
-		{name: "CacheGen", cacheLine: false, cacheGen: true},
-		{name: "CacheBoth", cacheLine: true, cacheGen: true},
-	}
-
-	for _, cfg := range cacheConfigs {
-		b.Run("SameRecord/"+cfg.name, func(b *testing.B) {
-			benchmarkEncoderCacheSameRecord(b, newEncoderWithCache(cfg.cacheLine, cfg.cacheGen), sameRecord)
-		})
-		b.Run("AlternatingMetadata/"+cfg.name, func(b *testing.B) {
-			benchmarkEncoderCacheAlternatingMetadata(b, newEncoderWithCache(cfg.cacheLine, cfg.cacheGen), alternatingTokens)
-		})
-		b.Run("VaryingGeneration/"+cfg.name, func(b *testing.B) {
-			benchmarkEncoderCacheVaryingGeneration(b, newEncoderWithCache(cfg.cacheLine, cfg.cacheGen), varyingGenTokens)
-		})
-		b.Run("HighGeneration/"+cfg.name, func(b *testing.B) {
-			benchmarkEncoderCacheHighGeneration(b, newEncoderWithCache(cfg.cacheLine, cfg.cacheGen), highGenRecord)
-		})
-	}
-}
-
-// BenchmarkEncoderNeverExpireVoidTime measures EncodeToken with VoidTime 0 (never expire).
-// cacheGen precomputes the "+ t 0\n" line alongside generation and bin-count lines.
-func BenchmarkEncoderNeverExpireVoidTime(b *testing.B) {
-	key, err := a.NewKey("test", "demo", "benchmark-key")
-	require.NoError(b, err)
-
-	neverExpireRecord := cacheBenchmarkToken(key, 42, models.VoidTimeNeverExpire)
-
-	warmOut, warmErr := newEncoderWithCache(true, false).EncodeToken(neverExpireRecord, nil)
-	require.NoError(b, warmErr)
-	b.SetBytes(int64(len(warmOut)))
-
-	for _, cacheGen := range []bool{false, true} {
-		b.Run(fmt.Sprintf("cacheGen=%v", cacheGen), func(b *testing.B) {
-			encoder := newEncoderWithCache(true, cacheGen)
-			benchmarkEncoderCacheSameRecord(b, encoder, neverExpireRecord)
-		})
-	}
-}
-
-func BenchmarkAppendVoidTimeLine(b *testing.B) {
-	var buf [32]byte
-	for _, cache := range []bool{false, true} {
-		b.Run(fmt.Sprintf("VoidTime0/cache=%v", cache), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				dst := appendVoidTimeLine(nil, models.VoidTimeNeverExpire, cache, buf[:0])
-				if len(dst) == 0 {
-					b.Fatal("empty output")
+				var err error
+				out, err = encoder.EncodeToken(bm.tokens[i%len(bm.tokens)], out[:0])
+				if err != nil {
+					b.Fatal(err)
 				}
+
+				i++
 			}
 		})
-	}
-}
-
-func benchmarkEncoderCacheSameRecord(b *testing.B, encoder *Encoder, token *models.Token) {
-	b.Helper()
-	b.ReportAllocs()
-
-	out := make([]byte, 0, 4096)
-	for b.Loop() {
-		out = out[:0]
-
-		var err error
-		out, err = encoder.EncodeToken(token, out)
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func benchmarkEncoderCacheAlternatingMetadata(b *testing.B, encoder *Encoder, tokens []*models.Token) {
-	b.Helper()
-	b.ReportAllocs()
-
-	out := make([]byte, 0, 4096)
-	i := 0
-	for b.Loop() {
-		out = out[:0]
-
-		var err error
-		out, err = encoder.EncodeToken(tokens[i&1], out)
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		i++
-	}
-}
-
-func benchmarkEncoderCacheVaryingGeneration(b *testing.B, encoder *Encoder, tokens []*models.Token) {
-	b.Helper()
-	b.ReportAllocs()
-
-	out := make([]byte, 0, 4096)
-	i := 0
-	for b.Loop() {
-		out = out[:0]
-
-		var err error
-		out, err = encoder.EncodeToken(tokens[i%len(tokens)], out)
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		i++
-	}
-}
-
-func benchmarkEncoderCacheHighGeneration(b *testing.B, encoder *Encoder, token *models.Token) {
-	b.Helper()
-	b.ReportAllocs()
-
-	out := make([]byte, 0, 4096)
-	for b.Loop() {
-		out = out[:0]
-
-		var err error
-		out, err = encoder.EncodeToken(token, out)
-		if err != nil {
-			b.Fatal(err)
-		}
 	}
 }
 
@@ -1606,7 +1444,7 @@ func mixedBenchmarkRecord() *models.Record {
 	}
 }
 
-// BenchmarkEncodeRecord matches legacy_encoder.BenchmarkEncodeRecord on the same mixed-type record.
+// BenchmarkEncodeRecord encodes a mixed-type record.
 func BenchmarkEncodeRecord(b *testing.B) {
 	token := &models.Token{
 		Type:   models.TokenTypeRecord,
@@ -1687,4 +1525,54 @@ func base64Encode(v []byte) []byte {
 
 	// Return a slice that references the pooled buffer
 	return buf
+}
+
+// Parallel file writers share one Encoder, so run it with -race.
+func TestEncoder_ConcurrentMixedSets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workers = 8
+		records = 2_000
+	)
+
+	sets := []string{"set0", "set 1", "", "set3"}
+	tokens := make([]*models.Token, len(sets))
+	expected := make([]string, len(sets))
+
+	for i, set := range sets {
+		key, aErr := a.NewKey("test", set, i)
+		require.NoError(t, aErr)
+
+		tokens[i] = models.NewAerospikeRecordToken(&a.Record{Key: key, Bins: a.BinMap{"bin": i}}, nil)
+
+		// A new encoder has nothing cached yet, so its output is the reference.
+		line, err := NewEncoder(testEncoderConfig).EncodeToken(tokens[i], nil)
+		require.NoError(t, err)
+
+		expected[i] = string(line)
+	}
+
+	encoder := NewEncoder(testEncoderConfig)
+
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			var buf []byte
+
+			for i := range records {
+				n := (worker + i) % len(sets)
+
+				var err error
+
+				buf, err = encoder.EncodeToken(tokens[n], buf[:0])
+				if err != nil || string(buf) != expected[n] {
+					t.Errorf("worker %d: got %q, error %v, want %q", worker, buf, err, expected[n])
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
 }

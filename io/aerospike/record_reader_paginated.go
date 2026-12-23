@@ -275,9 +275,7 @@ func (r *paginatedRecordReader) handleResult(res *a.Result) (*models.Token, erro
 		r.config.rpsCollector.Increment()
 	}
 
-	rec := models.Record{Record: res.Record}
-
-	return models.NewRecordToken(&rec, 0, &active.pfs), nil
+	return models.NewAerospikeRecordToken(res.Record, &active.pfs), nil
 }
 
 func (r *paginatedRecordReader) finishActiveScan() error {

@@ -57,7 +57,6 @@ func (p *voidTimeSetter) Process(t *models.Token) (*models.Token, error) {
 	if record.Expiration == models.ExpirationNever {
 		record.VoidTime = models.VoidTimeNeverExpire
 	} else {
-		// Reading the clock is not free, do it only for records that expire.
 		record.VoidTime = p.getNow().Seconds + int64(record.Expiration)
 	}
 

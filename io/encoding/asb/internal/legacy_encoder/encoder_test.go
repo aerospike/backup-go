@@ -1735,11 +1735,11 @@ func Test_WriteRawBlobBinLanguageTypes(t *testing.T) {
 		typeChar     string
 		particleType int
 	}{
-		{name: "java", typeChar: "J", particleType: particleTypeJavaBlob},
-		{name: "csharp", typeChar: "C", particleType: particleTypeCSharpBlob},
-		{name: "python", typeChar: "P", particleType: particleTypePythonBlob},
-		{name: "ruby", typeChar: "R", particleType: particleTypeRubyBlob},
-		{name: "erlang", typeChar: "E", particleType: particleTypeErlangBlob},
+		{name: "java", typeChar: "J", particleType: 7},
+		{name: "csharp", typeChar: "C", particleType: 8},
+		{name: "python", typeChar: "P", particleType: 9},
+		{name: "ruby", typeChar: "R", particleType: 10},
+		{name: "erlang", typeChar: "E", particleType: 12},
 	}
 
 	for _, tt := range tests {

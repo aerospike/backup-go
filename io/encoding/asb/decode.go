@@ -817,6 +817,8 @@ var bytesBinTypes = map[byte]struct{}{
 }
 
 // language specific blobs: the content is not interpreted, but the particle type must be kept on restore.
+// PHP blobs (- H) are left out: the client reads them back as plain bytes, so a backup cannot write - H
+// for them. Keeping their type needs a client change and is not part of this.
 var languageBlobParticleTypes = map[byte]int{
 	binTypeBytesJava:   particleTypeJavaBlob,
 	binTypeBytesCSharp: particleTypeCSharpBlob,

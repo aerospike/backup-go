@@ -1700,11 +1700,11 @@ func TestAppendRawBlobBinLanguageTypes(t *testing.T) {
 		typeChar     string
 		particleType int
 	}{
-		{name: "java", typeChar: "J", particleType: particleTypeJavaBlob},
-		{name: "csharp", typeChar: "C", particleType: particleTypeCSharpBlob},
-		{name: "python", typeChar: "P", particleType: particleTypePythonBlob},
-		{name: "ruby", typeChar: "R", particleType: particleTypeRubyBlob},
-		{name: "erlang", typeChar: "E", particleType: particleTypeErlangBlob},
+		{name: "java", typeChar: "J", particleType: 7},
+		{name: "csharp", typeChar: "C", particleType: 8},
+		{name: "python", typeChar: "P", particleType: 9},
+		{name: "ruby", typeChar: "R", particleType: 10},
+		{name: "erlang", typeChar: "E", particleType: 12},
 	}
 
 	for _, tt := range tests {
@@ -1717,7 +1717,7 @@ func TestAppendRawBlobBinLanguageTypes(t *testing.T) {
 			t.Run(fmt.Sprintf("%s compact=%t", tt.name, compact), func(t *testing.T) {
 				t.Parallel()
 
-				encoder := NewEncoder(NewEncoderConfig("test", compact, models.SIndexInfo{}))
+				encoder := NewEncoder(NewEncoderConfig("test", compact, false, models.SIndexInfo{}))
 				value := &a.RawBlobValue{ParticleType: tt.particleType, Data: data}
 
 				var number [32]byte

@@ -102,6 +102,11 @@ func roundTripCases() []roundTripCase {
 			record:  roundTripRecord(stringKey, allTypesBins, 42, 1712345678),
 		},
 		{
+			name:    "all_types_compact",
+			compact: true,
+			record:  roundTripRecord(stringKey, allTypesBins, 42, 1712345678),
+		},
+		{
 			name:    "many_int_bins",
 			compact: false,
 			record:  roundTripRecord(stringKey, manyInts, 10, 1200),

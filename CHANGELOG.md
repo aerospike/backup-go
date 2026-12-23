@@ -18,7 +18,7 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 ### Added
 
 - Backup and restore of the vector data type. A records file backed up from a cluster that
-  supports vectors (Aerospike 8.1 and later) has the ASB version 3.4, whether or not it holds
+  supports vectors (Aerospike 8.2.1 and later) has the ASB version 3.4, whether or not it holds
   vector bins. Earlier releases of the library cannot restore such files, they fail with
   `ErrUnsupported`. (BKRS-505)
 - `ClusterInfo.SupportsVectorDataType` and `asinfo.Client.SupportsVectorDataType` report whether

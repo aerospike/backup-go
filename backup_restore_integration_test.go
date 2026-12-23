@@ -113,6 +113,8 @@ const (
 	dtTypeGeoJSON = "GeoJSON"
 	dtTypeHLL     = "HLL"
 	dtTypeVector  = "Vector"
+
+	dtTypeVectorCompact = "VectorCompact"
 )
 
 // Bin names.
@@ -195,12 +197,22 @@ const (
 	// dtVectorHeaderSize is the serialized vector header: version, element type
 	// and dimension count.
 	dtVectorHeaderSize = 6
+	// dtVectorMaxSize is the largest serialized vector the server accepts: the
+	// header plus 256 KiB of elements.
+	dtVectorMaxSize = dtVectorHeaderSize + 256<<10
 	// dtVectorElementTypes is the number of vector element types.
 	dtVectorElementTypes = 4
 	// dtFloat16FiniteLimit bounds the magnitude bits of a float16 element below
 	// the all-ones exponent, which encodes NaN and infinity.
 	dtFloat16FiniteLimit = 0x7C00
 	dtFloat16SignBit     = 0x8000
+)
+
+// First line of a records file. The version is raised only when the cluster can
+// hold vectors, so that older releases can restore backups of older clusters.
+const (
+	dtRecordsHeaderDefault = "Version 3.1"
+	dtRecordsHeaderVector  = "Version 3.4"
 )
 
 // dtIntValues cycles through the edges of the integer particle.
@@ -235,6 +247,8 @@ var (
 	dtClassMedium = dtSizeClass{name: "100kb", size: dtSizeMedium, records: dtRecordsDefault}
 	dtClassLarge  = dtSizeClass{name: "1mb", size: dtSizeLarge, records: dtRecordsLarge}
 	dtClassHuge   = dtSizeClass{name: "7mb", size: dtSizeHuge, records: dtRecordsHuge}
+
+	dtClassVectorMax = dtSizeClass{name: "max", size: dtVectorMaxSize, records: dtRecordsLarge}
 )
 
 // dtWriter populates one test set and reports the bins the database is expected
@@ -250,6 +264,8 @@ type dtSpec struct {
 	classes []dtSizeClass
 	// needsVector skips the case on clusters without native vector support.
 	needsVector bool
+	// compact backs the case up without base64 encoding.
+	compact bool
 }
 
 // testBins is a collection of all supported bin types
@@ -460,8 +476,16 @@ func dtSpecs() []dtSpec {
 			// A vector payload is capped at 256 KiB, so it has no large buckets.
 			name:        dtTypeVector,
 			writer:      dtVectorWriter{},
-			classes:     []dtSizeClass{dtClassSmall, dtClassMedium},
+			classes:     []dtSizeClass{dtClassSmall, dtClassMedium, dtClassVectorMax},
 			needsVector: true,
+		},
+		{
+			// Compact vectors have their own encoder and decoder paths.
+			name:        dtTypeVectorCompact,
+			writer:      dtVectorWriter{},
+			classes:     []dtSizeClass{dtClassSmall, dtClassMedium, dtClassVectorMax},
+			needsVector: true,
+			compact:     true,
 		},
 	}
 }
@@ -505,14 +529,19 @@ func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec,
 
 	directory := path.Join(t.TempDir(), fmt.Sprintf("%s_%d", setName, time.Now().UnixNano()))
 
+	backupConfig := dtBackupConfig(setName, class.size)
+	backupConfig.Compact = spec.compact
+
 	bStat, rStat, err := runBackupRestoreLocal(
 		ctx,
 		client,
 		directory,
-		dtBackupConfig(setName, class.size),
+		backupConfig,
 		dtRestoreConfig(client, class.size),
 	)
 	require.NoError(t, err)
+
+	dtRequireRecordsHeader(t, client, directory)
 
 	// Validate stats.
 	require.Equal(t, uint64(class.records), bStat.GetReadRecords())
@@ -546,6 +575,29 @@ func dtRunCase(ctx context.Context, t *testing.T, client *a.Client, spec dtSpec,
 		// Generation is not compared: restore rewrites the record, so a fresh
 		// generation is expected. Void time is preserved and therefore is.
 		require.Equalf(t, expected.Expiration, actual.Expiration, "expiration mismatch: %v", key)
+	}
+}
+
+// dtRequireRecordsHeader asserts that every backup file in the directory starts
+// with the ASB version that matches the cluster.
+func dtRequireRecordsHeader(t *testing.T, client *a.Client, directory string) {
+	t.Helper()
+
+	want := dtRecordsHeaderDefault
+	if dtClusterSupportsVector(client) {
+		want = dtRecordsHeaderVector
+	}
+
+	entries, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+
+	for _, entry := range entries {
+		data, err := os.ReadFile(path.Join(directory, entry.Name()))
+		require.NoError(t, err)
+
+		header, _, _ := strings.Cut(string(data[:min(len(data), 64)]), "\n")
+		require.Equalf(t, want, header, "unexpected ASB version in %s", entry.Name())
 	}
 }
 

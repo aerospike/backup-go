@@ -1321,10 +1321,11 @@ func readBytesSizedInto(src *countingReader, sizeDelim byte, buf []byte, maxLen 
 		return nil, err
 	}
 
-	n := int(length)
-	if n > maxLen {
-		return nil, fmt.Errorf("%w: value size %d exceeds max %d", errclass.ErrCorruptData, n, maxLen)
+	if int64(length) > int64(maxLen) {
+		return nil, fmt.Errorf("%w: value size %d exceeds max %d", errclass.ErrCorruptData, length, maxLen)
 	}
+
+	n := int(length)
 
 	if err := expectChar(src, sizeDelim); err != nil {
 		return nil, err

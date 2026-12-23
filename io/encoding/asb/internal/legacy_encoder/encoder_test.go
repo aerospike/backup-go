@@ -1723,3 +1723,47 @@ func Test_WriteRawBlobBin(t *testing.T) {
 		})
 	}
 }
+
+func Test_WriteRawBlobBinLanguageTypes(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("hello")
+	b64Data := base64.StdEncoding.EncodeToString(data)
+
+	tests := []struct {
+		name         string
+		typeChar     string
+		particleType int
+	}{
+		{name: "java", typeChar: "J", particleType: 7},
+		{name: "csharp", typeChar: "C", particleType: 8},
+		{name: "python", typeChar: "P", particleType: 9},
+		{name: "ruby", typeChar: "R", particleType: 10},
+		{name: "erlang", typeChar: "E", particleType: 12},
+	}
+
+	for _, tt := range tests {
+		for _, compact := range []bool{false, true} {
+			want := fmt.Sprintf("- %s binName %d %s\n", tt.typeChar, len(b64Data), b64Data)
+			if compact {
+				want = fmt.Sprintf("- %s! binName %d %s\n", tt.typeChar, len(data), data)
+			}
+
+			t.Run(fmt.Sprintf("%s compact=%t", tt.name, compact), func(t *testing.T) {
+				t.Parallel()
+
+				w := &bytes.Buffer{}
+				value := &a.RawBlobValue{ParticleType: tt.particleType, Data: data}
+
+				got, err := writeRawBlobBin(value, "binName", compact, w)
+				if err != nil {
+					t.Fatalf("writeRawBlobBin() error = %v", err)
+				}
+
+				if got != len(want) || w.String() != want {
+					t.Errorf("writeRawBlobBin() = %d %q, want %d %q", got, w.String(), len(want), want)
+				}
+			})
+		}
+	}
+}

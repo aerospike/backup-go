@@ -177,3 +177,27 @@ var (
 	namespaceToken  = []byte(tokenNamespace)
 	metadataSection = []byte{markerMetadataSection}
 )
+
+// language specific blob bins, the content is kept as it is
+var (
+	binJavaTypePrefix          = []byte("- J ")
+	binJavaTypeCompactPrefix   = []byte("- J! ")
+	binCSharpTypePrefix        = []byte("- C ")
+	binCSharpTypeCompactPrefix = []byte("- C! ")
+	binPythonTypePrefix        = []byte("- P ")
+	binPythonTypeCompactPrefix = []byte("- P! ")
+	binRubyTypePrefix          = []byte("- R ")
+	binRubyTypeCompactPrefix   = []byte("- R! ")
+	binErlangTypePrefix        = []byte("- E ")
+	binErlangTypeCompactPrefix = []byte("- E! ")
+)
+
+// Particle types of the language specific blobs. aerospike-client-go v8.11.0 has no constants for them.
+// TODO: use the client constants once a release has them.
+const (
+	particleTypeJavaBlob   = 7
+	particleTypeCSharpBlob = 8
+	particleTypePythonBlob = 9
+	particleTypeRubyBlob   = 10
+	particleTypeErlangBlob = 12
+)

@@ -328,6 +328,11 @@ unreleased, so its API changes without a deprecation period. (BKRS-494)
 
 ### Fixed
 
+- A restore wrote the Java, C#, Python, Ruby and Erlang blob bins of a backup (`- J`, `- C`, `- P`,
+  `- R` and `- E`) as plain blobs. It now keeps their original particle type, and the decoder returns
+  these bins as `*aerospike.RawBlobValue` instead of `[]byte`. A backup still writes such bins as nil
+  (`- N`) and loses their content, because `aerospike-client-go` returns them as nil. The encoders
+  are ready for a client version that returns them.
 - `pkg/server/segvalidator` reported every segment of a backup written under a path as missing:
   a manifest names its segments from that path down, leaving the path out, and the segments were
   looked for at the root of the storage. The segments a manifest names are now located below the

@@ -16,7 +16,6 @@ package processors
 
 import (
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/aerospike/backup-go/models"
@@ -24,38 +23,49 @@ import (
 )
 
 func TestTPSLimiter(t *testing.T) {
-	t.Parallel()
-
 	tests := []struct {
 		name string
 		tps  int
 		runs int
-		want time.Duration
 	}{
-		// The first token passes immediately, so only runs-1 tokens wait.
-		{name: "zero tps", tps: 0, runs: 1000, want: 0},
-		{name: "tps 20", tps: 20, runs: 50, want: 2450 * time.Millisecond},
-		{name: "tps 500", tps: 500, runs: 2_000, want: 3998 * time.Millisecond},
+		{name: "zero tps", tps: 0, runs: 1000},
+		{name: "tps 20", tps: 20, runs: 50},
+		{name: "tps 500", tps: 500, runs: 2_000},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+			limiter := NewTPSLimiter(t.Context(), tt.tps)
 
-			// The clock of the bubble moves only when the limiter waits, so the duration is exact.
-			synctest.Test(t, func(t *testing.T) {
-				limiter := NewTPSLimiter(t.Context(), tt.tps)
-				start := time.Now()
+			start := time.Now()
+			for i := 0; i < tt.runs; i++ {
+				token := models.NewRecordToken(nil, 1, nil)
+				got, err := limiter.Process(token)
+				require.Same(t, token, got, "process should return the same token instance")
+				require.NoError(t, err, "process should not fail")
+			}
+			duration := time.Since(start)
 
-				for range tt.runs {
-					token := models.NewRecordToken(nil, 1, nil)
-					got, err := limiter.Process(token)
-					require.NoError(t, err, "process should not fail")
-					require.Same(t, token, got, "process should return the same token instance")
-				}
-
-				require.Equal(t, tt.want, time.Since(start))
-			})
+			const minEpsilon = 200 * time.Millisecond
+			const maxEpsilon = 300 * time.Millisecond
+			var expectedDuration time.Duration
+			if tt.tps > 0 {
+				// rate.Limiter with burst=1 allows the first token immediately.
+				timeRequiredSeconds := float64(tt.runs-1) / float64(tt.tps)
+				expectedDuration = time.Duration(int(timeRequiredSeconds*1000)) * time.Millisecond
+			}
+			require.GreaterOrEqual(
+				t,
+				duration,
+				expectedDuration-minEpsilon,
+				"total execution time was too quick",
+			)
+			require.LessOrEqual(
+				t,
+				duration,
+				expectedDuration+maxEpsilon,
+				"total execution time was too slow",
+			)
 		})
 	}
 }

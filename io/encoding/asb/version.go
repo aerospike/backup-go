@@ -46,7 +46,7 @@ type version struct {
 
 // newVersion creates new version.
 //
-//nolint:unparam // Major version is always 3, but in can be changed any time.
+//nolint:unparam // Major version is always 3 now, but it can change.
 func newVersion(major, minor int) *version {
 	return &version{Major: major, Minor: minor}
 }

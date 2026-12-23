@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aerospike/backup-go/models"
@@ -29,10 +30,15 @@ import (
 )
 
 const (
-	testCount     = 5
-	testSize      = 10
-	testDelay     = 100 * time.Millisecond
-	testLongDelay = 300 * time.Millisecond
+	testCount = 5
+	testSize  = 10
+	testDelay = 100 * time.Millisecond
+	// testTicksBeforeCancel is the number of tokens that a source sending one token
+	// every testDelay has sent after testLongDelay.
+	testTicksBeforeCancel = 3
+	// testLongDelay ends between two tokens, so a cancellation after it never
+	// happens at the same moment as a token on the fake clock.
+	testLongDelay = testTicksBeforeCancel*testDelay + testDelay/2
 )
 
 var errTest = errors.New("test error")
@@ -49,428 +55,453 @@ func testToken() *models.Token {
 func TestChains_ReaderBackupChain(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
 
-	var mockCounter int
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		if mockCounter < testCount {
-			mockCounter++
-			time.Sleep(testDelay)
-			return testToken(), nil
+		var mockCounter int
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			if mockCounter < testCount {
+				mockCounter++
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
+
+			return nil, io.EOF
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return readChain.Run(t.Context())
+		})
+
+		var resultCounter int
+		for range output {
+			resultCounter++
 		}
 
-		return nil, io.EOF
+		err := g.Wait()
+		require.NoError(t, err)
+		require.Equal(t, testCount, resultCounter)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return readChain.Run(t.Context())
-	})
-
-	var resultCounter int
-	for range output {
-		resultCounter++
-	}
-
-	err := g.Wait()
-	require.NoError(t, err)
-	require.Equal(t, testCount, resultCounter)
 }
 
 func TestChains_ReaderBackupChainContextCancel(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
+		ctx, cancel := context.WithCancel(t.Context())
 
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		time.Sleep(testDelay)
-		return testToken(), nil
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			time.Sleep(testDelay)
+			return testToken(), nil
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		go func() {
+			time.Sleep(testLongDelay)
+			cancel()
+		}()
+
+		g := &errgroup.Group{}
+		g.Go(func() error {
+			return readChain.Run(ctx)
+		})
+
+		for range output {
+			_ = 0 // Read from output to avoid deadlock.
+		}
+
+		err := g.Wait()
+		require.ErrorIs(t, err, context.Canceled)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	go func() {
-		time.Sleep(testLongDelay)
-		cancel()
-	}()
-
-	g := &errgroup.Group{}
-	g.Go(func() error {
-		return readChain.Run(ctx)
-	})
-
-	for range output {
-		_ = 0 // Read from output to avoid deadlock.
-	}
-
-	err := g.Wait()
-	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestChains_ReaderBackupChainContextCancelSecond(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
+		ctx, cancel := context.WithCancel(t.Context())
 
-	var mockCounter int
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		if mockCounter < testCount {
-			mockCounter++
-			time.Sleep(testDelay)
-			return testToken(), nil
-		}
+		var mockCounter int
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			if mockCounter < testCount {
+				mockCounter++
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
 
-		return nil, context.Canceled
+			return nil, context.Canceled
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		go func() {
+			time.Sleep(testLongDelay)
+			cancel()
+		}()
+
+		g := &errgroup.Group{}
+		g.Go(func() error {
+			return readChain.Run(ctx)
+		})
+
+		<-output
+
+		err := g.Wait()
+		require.ErrorIs(t, err, context.Canceled)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	go func() {
-		time.Sleep(testLongDelay)
-		cancel()
-	}()
-
-	g := &errgroup.Group{}
-	g.Go(func() error {
-		return readChain.Run(ctx)
-	})
-
-	<-output
-
-	err := g.Wait()
-	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestChains_ReaderBackupChainContextReaderError(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
 
-	var mockCounter int
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		if mockCounter < testCount {
-			mockCounter++
-			time.Sleep(testDelay)
-			return testToken(), nil
+		var mockCounter int
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			if mockCounter < testCount {
+				mockCounter++
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
+
+			return nil, errTest
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return readChain.Run(t.Context())
+		})
+
+		for range output {
+			_ = 0 // Read from output to avoid deadlock.
 		}
 
-		return nil, errTest
+		err := g.Wait()
+		require.ErrorIs(t, err, errTest)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	processorMock.EXPECT().Process(testToken()).Return(testToken(), nil)
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return readChain.Run(t.Context())
-	})
-
-	for range output {
-		_ = 0 // Read from output to avoid deadlock.
-	}
-
-	err := g.Wait()
-	require.ErrorIs(t, err, errTest)
 }
 
 func TestChains_ReaderBackupChainContextProcessorError(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
 
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		time.Sleep(testDelay)
-		return testToken(), nil
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			time.Sleep(testDelay)
+			return testToken(), nil
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		processorMock.EXPECT().Process(testToken()).Return(nil, errTest)
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return readChain.Run(t.Context())
+		})
+
+		for range output {
+			_ = 0 // Read from output to avoid deadlock.
+		}
+
+		err := g.Wait()
+		require.ErrorIs(t, err, errTest)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	processorMock.EXPECT().Process(testToken()).Return(nil, errTest)
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return readChain.Run(t.Context())
-	})
-
-	for range output {
-		_ = 0 // Read from output to avoid deadlock.
-	}
-
-	err := g.Wait()
-	require.ErrorIs(t, err, errTest)
 }
 
 func TestChains_ReaderBackupChainContextProcessorFiltered(t *testing.T) {
 	t.Parallel()
 
-	readerMock := mocks.NewMockReader(t)
+	synctest.Test(t, func(t *testing.T) {
+		readerMock := mocks.NewMockReader(t)
 
-	var mockCounterRead int
-	readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
-		if mockCounterRead < testCount*2 {
-			mockCounterRead++
-			time.Sleep(testDelay)
+		var mockCounterRead int
+		readerMock.EXPECT().Read(mock.Anything).RunAndReturn(func(context.Context) (*models.Token, error) {
+			if mockCounterRead < testCount*2 {
+				mockCounterRead++
+				time.Sleep(testDelay)
+				return testToken(), nil
+			}
+
+			return nil, io.EOF
+		})
+
+		readerMock.EXPECT().Close()
+
+		processorMock := mocks.NewMockProcessor(t)
+		var mockCounterProc int
+		processorMock.EXPECT().Process(testToken()).RunAndReturn(func(*models.Token) (*models.Token, error) {
+			if mockCounterProc < testCount {
+				mockCounterProc++
+				time.Sleep(testDelay)
+				return testToken(), models.ErrFilteredOut
+			}
+
 			return testToken(), nil
+		})
+
+		readChain, output := NewReaderChain(readerMock, processorMock)
+		require.NotNil(t, readChain)
+		require.NotNil(t, output)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return readChain.Run(t.Context())
+		})
+
+		var resultCounter int
+		for range output {
+			resultCounter++
 		}
 
-		return nil, io.EOF
+		err := g.Wait()
+		require.NoError(t, err)
+		// The first testCount tokens are filtered out.
+		require.Equal(t, testCount, resultCounter)
 	})
-
-	readerMock.EXPECT().Close()
-
-	processorMock := mocks.NewMockProcessor(t)
-	var mockCounterProc int
-	processorMock.EXPECT().Process(testToken()).RunAndReturn(func(*models.Token) (*models.Token, error) {
-		if mockCounterProc < testCount {
-			mockCounterProc++
-			time.Sleep(testDelay)
-			return testToken(), models.ErrFilteredOut
-		}
-
-		return testToken(), nil
-	})
-
-	readChain, output := NewReaderChain(readerMock, processorMock)
-	require.NotNil(t, readChain)
-	require.NotNil(t, output)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return readChain.Run(t.Context())
-	})
-
-	for range output {
-		_ = 0 // Read from output to avoid deadlock.
-	}
-
-	err := g.Wait()
-	require.NoError(t, err)
 }
 
 func TestChains_WriterBackupChain(t *testing.T) {
 	t.Parallel()
 
-	writerMock := mocks.NewMockWriter(t)
+	synctest.Test(t, func(t *testing.T) {
+		writerMock := mocks.NewMockWriter(t)
 
-	var mockCounterWrite int
-	writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		mockCounterWrite++
-		return testSize, nil
+		var mockCounterWrite int
+		writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			mockCounterWrite++
+			return testSize, nil
+		})
+
+		writerMock.EXPECT().Close().Return(nil)
+
+		writeChain, input := NewWriterChain(writerMock, nil)
+		require.NotNil(t, writeChain)
+		require.NotNil(t, input)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return writeChain.Run(t.Context())
+		})
+
+		g.Go(func() error {
+			for range testCount {
+				time.Sleep(testDelay)
+				input <- testToken()
+			}
+
+			close(input)
+			return nil
+		})
+
+		err := g.Wait()
+		require.NoError(t, err)
+		require.Equal(t, testCount, mockCounterWrite)
 	})
-
-	writerMock.EXPECT().Close().Return(nil)
-
-	writeChain, input := NewWriterChain(writerMock, nil)
-	require.NotNil(t, writeChain)
-	require.NotNil(t, input)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return writeChain.Run(t.Context())
-	})
-
-	g.Go(func() error {
-		for range testCount {
-			time.Sleep(testDelay)
-			input <- testToken()
-		}
-
-		close(input)
-		return nil
-	})
-
-	err := g.Wait()
-	require.NoError(t, err)
-	require.Equal(t, testCount, mockCounterWrite)
 }
 
 func TestChains_WriterBackupChainContextCancel(t *testing.T) {
 	t.Parallel()
 
-	writerMock := mocks.NewMockWriter(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	synctest.Test(t, func(t *testing.T) {
+		writerMock := mocks.NewMockWriter(t)
+		ctx, cancel := context.WithCancel(t.Context())
 
-	var mockCounterWrite int
-	writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		mockCounterWrite++
-		return testSize, nil
+		var mockCounterWrite int
+		writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			mockCounterWrite++
+			return testSize, nil
+		})
+
+		writerMock.EXPECT().Close().Return(nil)
+
+		writeChain, input := NewWriterChain(writerMock, nil)
+		require.NotNil(t, writeChain)
+		require.NotNil(t, input)
+
+		go func() {
+			time.Sleep(testLongDelay)
+			cancel()
+		}()
+
+		g := &errgroup.Group{}
+		g.Go(func() error {
+			return writeChain.Run(ctx)
+		})
+
+		g.Go(func() error {
+			for range testCount {
+				time.Sleep(testDelay)
+				input <- testToken()
+			}
+			return nil
+		})
+
+		err := g.Wait()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, testTicksBeforeCancel, mockCounterWrite)
 	})
-
-	writerMock.EXPECT().Close().Return(nil)
-
-	writeChain, input := NewWriterChain(writerMock, nil)
-	require.NotNil(t, writeChain)
-	require.NotNil(t, input)
-
-	go func() {
-		time.Sleep(testLongDelay)
-		cancel()
-	}()
-
-	g := &errgroup.Group{}
-	g.Go(func() error {
-		return writeChain.Run(ctx)
-	})
-
-	g.Go(func() error {
-		for range testCount {
-			time.Sleep(testDelay)
-			input <- testToken()
-		}
-		return nil
-	})
-
-	err := g.Wait()
-	require.ErrorIs(t, err, context.Canceled)
-	require.Positive(t, mockCounterWrite)
 }
 
 func TestChains_WriterBackupChainWriterError(t *testing.T) {
 	t.Parallel()
 
-	writerMock := mocks.NewMockWriter(t)
+	synctest.Test(t, func(t *testing.T) {
+		writerMock := mocks.NewMockWriter(t)
 
-	writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		return testSize, errTest
+		writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			return testSize, errTest
+		})
+
+		writerMock.EXPECT().Close().Return(nil)
+
+		writeChain, input := NewWriterChain(writerMock, nil)
+		require.NotNil(t, writeChain)
+		require.NotNil(t, input)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			return writeChain.Run(t.Context())
+		})
+
+		g.Go(func() error {
+			for range testCount {
+				time.Sleep(testDelay)
+				input <- testToken()
+			}
+
+			close(input)
+			return nil
+		})
+
+		err := g.Wait()
+		require.ErrorIs(t, err, errTest)
 	})
-
-	writerMock.EXPECT().Close().Return(nil)
-
-	writeChain, input := NewWriterChain(writerMock, nil)
-	require.NotNil(t, writeChain)
-	require.NotNil(t, input)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		return writeChain.Run(t.Context())
-	})
-
-	g.Go(func() error {
-		for range testCount {
-			time.Sleep(testDelay)
-			input <- testToken()
-		}
-
-		close(input)
-		return nil
-	})
-
-	err := g.Wait()
-	require.ErrorIs(t, err, errTest)
 }
 
 func TestChains_WriterBackupChainCloseError(t *testing.T) {
 	t.Parallel()
 
-	writerMock := mocks.NewMockWriter(t)
+	synctest.Test(t, func(t *testing.T) {
+		writerMock := mocks.NewMockWriter(t)
 
-	writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		return testSize, nil
+		writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			return testSize, nil
+		})
+
+		writerMock.EXPECT().Close().Return(errTest)
+
+		writeChain, input := NewWriterChain(writerMock, nil)
+		require.NotNil(t, writeChain)
+		require.NotNil(t, input)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			err := writeChain.Run(t.Context())
+			return err
+		})
+
+		g.Go(func() error {
+			for range testCount {
+				time.Sleep(testDelay)
+				input <- testToken()
+			}
+
+			close(input)
+			return nil
+		})
+
+		err := g.Wait()
+		require.ErrorIs(t, err, errTest)
 	})
-
-	writerMock.EXPECT().Close().Return(errTest)
-
-	writeChain, input := NewWriterChain(writerMock, nil)
-	require.NotNil(t, writeChain)
-	require.NotNil(t, input)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		err := writeChain.Run(t.Context())
-		return err
-	})
-
-	g.Go(func() error {
-		for range testCount {
-			time.Sleep(testDelay)
-			input <- testToken()
-		}
-
-		close(input)
-		return nil
-	})
-
-	err := g.Wait()
-	require.ErrorIs(t, err, errTest)
 }
 
 func TestChains_WriterBackupChainBothError(t *testing.T) {
 	t.Parallel()
 
-	writerMock := mocks.NewMockWriter(t)
+	synctest.Test(t, func(t *testing.T) {
+		writerMock := mocks.NewMockWriter(t)
 
-	writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
-		return testSize, errTest
+		writerMock.EXPECT().Write(testToken()).RunAndReturn(func(*models.Token) (int, error) {
+			return testSize, errTest
+		})
+
+		writerMock.EXPECT().Close().Return(errTest)
+
+		writeChain, input := NewWriterChain(writerMock, nil)
+		require.NotNil(t, writeChain)
+		require.NotNil(t, input)
+
+		g := &errgroup.Group{}
+
+		g.Go(func() error {
+			err := writeChain.Run(t.Context())
+			return err
+		})
+
+		g.Go(func() error {
+			for range testCount {
+				time.Sleep(testDelay)
+				input <- testToken()
+			}
+
+			close(input)
+			return nil
+		})
+
+		err := g.Wait()
+		require.ErrorIs(t, err, errTest)
+		require.ErrorContains(t, err, "write error")
+		require.ErrorContains(t, err, "close error")
 	})
-
-	writerMock.EXPECT().Close().Return(errTest)
-
-	writeChain, input := NewWriterChain(writerMock, nil)
-	require.NotNil(t, writeChain)
-	require.NotNil(t, input)
-
-	g := &errgroup.Group{}
-
-	g.Go(func() error {
-		err := writeChain.Run(t.Context())
-		return err
-	})
-
-	g.Go(func() error {
-		for range testCount {
-			time.Sleep(testDelay)
-			input <- testToken()
-		}
-
-		close(input)
-		return nil
-	})
-
-	err := g.Wait()
-	require.ErrorIs(t, err, errTest)
-	require.ErrorContains(t, err, "write error")
-	require.ErrorContains(t, err, "close error")
 }

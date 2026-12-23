@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aerospike/backup-go/models"
@@ -42,216 +43,230 @@ func TestFanout_Validation(t *testing.T) {
 func TestFanout_RunDefault(t *testing.T) {
 	t.Parallel()
 
-	inputs := make([]chan *models.Token, testParallel)
-	outputs := make([]chan *models.Token, testParallel*2)
+	synctest.Test(t, func(t *testing.T) {
+		inputs := make([]chan *models.Token, testParallel)
+		outputs := make([]chan *models.Token, testParallel*2)
 
-	for i := range testParallel {
-		inputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel {
+			inputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	for i := range testParallel * 2 {
-		outputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel * 2 {
+			outputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	fan, err := NewFanout(inputs, outputs, RoundRobin)
-	require.NoError(t, err)
+		fan, err := NewFanout(inputs, outputs, RoundRobin)
+		require.NoError(t, err)
 
-	// Generate data.
-	for i := range inputs {
-		go func(n int) {
-			defer close(inputs[n])
-			for range testCount {
-				time.Sleep(testDelay)
-				inputs[n] <- testToken()
-			}
-		}(i)
-	}
+		// Generate data.
+		for i := range inputs {
+			go func(n int) {
+				defer close(inputs[n])
+				for range testCount {
+					time.Sleep(testDelay)
+					inputs[n] <- testToken()
+				}
+			}(i)
+		}
 
-	// Consume data.
-	var (
-		counter      int
-		counterMutex sync.Mutex
-		wg           sync.WaitGroup
-	)
+		// Consume data.
+		var (
+			counter      int
+			counterMutex sync.Mutex
+			wg           sync.WaitGroup
+		)
 
-	for i := range outputs {
-		n := i
-		wg.Go(func() {
-			for range outputs[n] {
-				counterMutex.Lock()
-				counter++
-				counterMutex.Unlock()
-			}
-		})
-	}
+		for i := range outputs {
+			n := i
+			wg.Go(func() {
+				for range outputs[n] {
+					counterMutex.Lock()
+					counter++
+					counterMutex.Unlock()
+				}
+			})
+		}
 
-	fan.Run(t.Context())
+		fan.Run(t.Context())
 
-	wg.Wait()
-	// Compare results, after all our calculating routines are finished.
-	require.Equal(t, testCount*testParallel, counter)
+		wg.Wait()
+		// Compare results, after all our calculating routines are finished.
+		require.Equal(t, testCount*testParallel, counter)
+	})
 }
 
 func TestFanout_RunStraight(t *testing.T) {
 	t.Parallel()
 
-	inputs := make([]chan *models.Token, testParallel)
-	outputs := make([]chan *models.Token, testParallel)
+	synctest.Test(t, func(t *testing.T) {
+		inputs := make([]chan *models.Token, testParallel)
+		outputs := make([]chan *models.Token, testParallel)
 
-	for i := range testParallel {
-		inputs[i] = make(chan *models.Token, testBuffer)
-		outputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel {
+			inputs[i] = make(chan *models.Token, testBuffer)
+			outputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	fan, err := NewFanout(inputs, outputs, Fixed)
-	require.NoError(t, err)
+		fan, err := NewFanout(inputs, outputs, Fixed)
+		require.NoError(t, err)
 
-	// Generate data.
-	for i := range inputs {
-		go func(n int) {
-			defer close(inputs[n])
-			for range testCount {
-				time.Sleep(testDelay)
-				inputs[n] <- testToken()
-			}
-		}(i)
-	}
+		// Generate data.
+		for i := range inputs {
+			go func(n int) {
+				defer close(inputs[n])
+				for range testCount {
+					time.Sleep(testDelay)
+					inputs[n] <- testToken()
+				}
+			}(i)
+		}
 
-	// Consume data.
-	var (
-		counter      int
-		counterMutex sync.Mutex
-		wg           sync.WaitGroup
-	)
-	for i := range outputs {
-		n := i
-		wg.Go(func() {
-			for range outputs[n] {
-				counterMutex.Lock()
-				counter++
-				counterMutex.Unlock()
-			}
-		})
-	}
+		// Consume data.
+		var (
+			counter      int
+			counterMutex sync.Mutex
+			wg           sync.WaitGroup
+		)
+		for i := range outputs {
+			n := i
+			wg.Go(func() {
+				for range outputs[n] {
+					counterMutex.Lock()
+					counter++
+					counterMutex.Unlock()
+				}
+			})
+		}
 
-	fan.Run(t.Context())
+		fan.Run(t.Context())
 
-	wg.Wait()
-	// Compare results, after all our calculating routines are finished.
-	require.Equal(t, testCount*testParallel, counter)
+		wg.Wait()
+		// Compare results, after all our calculating routines are finished.
+		require.Equal(t, testCount*testParallel, counter)
+	})
 }
 
 func TestFanout_RunDefaultContextCancel(t *testing.T) {
 	t.Parallel()
 
-	inputs := make([]chan *models.Token, testParallel)
-	outputs := make([]chan *models.Token, testParallel*2)
+	synctest.Test(t, func(t *testing.T) {
+		inputs := make([]chan *models.Token, testParallel)
+		outputs := make([]chan *models.Token, testParallel*2)
 
-	for i := range testParallel {
-		inputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel {
+			inputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	for i := range testParallel * 2 {
-		outputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel * 2 {
+			outputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	fan, err := NewFanout(inputs, outputs, RoundRobin)
-	require.NoError(t, err)
+		fan, err := NewFanout(inputs, outputs, RoundRobin)
+		require.NoError(t, err)
 
-	// Generate data.
-	for i := range inputs {
-		go func(n int) {
-			defer close(inputs[n])
-			for range testCount {
-				time.Sleep(testDelay)
-				inputs[n] <- testToken()
-			}
-		}(i)
-	}
+		// Generate data.
+		var producers sync.WaitGroup
+		// The producers outlive the canceled fanout and must exit before the bubble ends.
+		defer producers.Wait()
 
-	// Consume data.
-	var (
-		counter      int
-		counterMutex sync.Mutex
-		wg           sync.WaitGroup
-	)
-	for i := range outputs {
-		n := i
-		wg.Go(func() {
-			for range outputs[n] {
-				counterMutex.Lock()
-				counter++
-				counterMutex.Unlock()
-			}
-		})
-	}
+		for i := range inputs {
+			producers.Go(func() {
+				defer close(inputs[i])
+				for range testCount {
+					time.Sleep(testDelay)
+					inputs[i] <- testToken()
+				}
+			})
+		}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(testLongDelay)
-		cancel()
-	}()
+		// Consume data.
+		var (
+			counter      int
+			counterMutex sync.Mutex
+			wg           sync.WaitGroup
+		)
+		for i := range outputs {
+			n := i
+			wg.Go(func() {
+				for range outputs[n] {
+					counterMutex.Lock()
+					counter++
+					counterMutex.Unlock()
+				}
+			})
+		}
 
-	fan.Run(ctx)
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(testLongDelay)
+			cancel()
+		}()
 
-	wg.Wait()
-	// Compare results, after all our calculating routines are finished.
-	require.Less(t, counter, testCount*testParallel)
-	require.Greater(t, counter, testCount)
+		fan.Run(ctx)
+
+		wg.Wait()
+		// Compare results, after all our calculating routines are finished.
+		require.Equal(t, testTicksBeforeCancel*testParallel, counter)
+	})
 }
 
 func TestFanout_RunStraightContextCancel(t *testing.T) {
 	t.Parallel()
 
-	inputs := make([]chan *models.Token, testParallel)
-	outputs := make([]chan *models.Token, testParallel)
+	synctest.Test(t, func(t *testing.T) {
+		inputs := make([]chan *models.Token, testParallel)
+		outputs := make([]chan *models.Token, testParallel)
 
-	for i := range testParallel {
-		inputs[i] = make(chan *models.Token, testBuffer)
-		outputs[i] = make(chan *models.Token, testBuffer)
-	}
+		for i := range testParallel {
+			inputs[i] = make(chan *models.Token, testBuffer)
+			outputs[i] = make(chan *models.Token, testBuffer)
+		}
 
-	fan, err := NewFanout(inputs, outputs, Fixed)
-	require.NoError(t, err)
+		fan, err := NewFanout(inputs, outputs, Fixed)
+		require.NoError(t, err)
 
-	// Generate data.
-	for i := range inputs {
-		go func(n int) {
-			defer close(inputs[n])
-			for range testCount {
-				time.Sleep(testDelay)
-				inputs[n] <- testToken()
-			}
-		}(i)
-	}
+		// Generate data.
+		var producers sync.WaitGroup
+		// The producers outlive the canceled fanout and must exit before the bubble ends.
+		defer producers.Wait()
 
-	// Consume data.
-	var (
-		counter      int
-		counterMutex sync.Mutex
-		wg           sync.WaitGroup
-	)
-	for i := range outputs {
-		n := i
-		wg.Go(func() {
-			for range outputs[n] {
-				counterMutex.Lock()
-				counter++
-				counterMutex.Unlock()
-			}
-		})
-	}
+		for i := range inputs {
+			producers.Go(func() {
+				defer close(inputs[i])
+				for range testCount {
+					time.Sleep(testDelay)
+					inputs[i] <- testToken()
+				}
+			})
+		}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(testLongDelay)
-		cancel()
-	}()
+		// Consume data.
+		var (
+			counter      int
+			counterMutex sync.Mutex
+			wg           sync.WaitGroup
+		)
+		for i := range outputs {
+			n := i
+			wg.Go(func() {
+				for range outputs[n] {
+					counterMutex.Lock()
+					counter++
+					counterMutex.Unlock()
+				}
+			})
+		}
 
-	fan.Run(ctx)
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(testLongDelay)
+			cancel()
+		}()
 
-	wg.Wait()
-	// Compare results, after all our calculating routines are finished.
-	require.Less(t, counter, testCount*testParallel)
-	require.Greater(t, counter, testCount)
+		fan.Run(ctx)
+
+		wg.Wait()
+		// Compare results, after all our calculating routines are finished.
+		require.Equal(t, testTicksBeforeCancel*testParallel, counter)
+	})
 }

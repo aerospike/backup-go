@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
@@ -2061,15 +2062,17 @@ func TestClient_parseResultResponse(t *testing.T) {
 func TestClient_GetBackupStatus(t *testing.T) {
 	t.Parallel()
 
-	mockNodeGetter := mocks.NewMockNodeGetter(t)
-	mockNodeGetter.EXPECT().GetNodes().Return([]*a.Node{})
+	synctest.Test(t, func(t *testing.T) {
+		mockNodeGetter := mocks.NewMockNodeGetter(t)
+		mockNodeGetter.EXPECT().GetNodes().Return([]*a.Node{})
 
-	ic := newClient(mockNodeGetter, testInfoPolicy, models.NewDefaultRetryPolicy())
+		ic := newClient(mockNodeGetter, testInfoPolicy, models.NewDefaultRetryPolicy())
 
-	ctx := t.Context()
+		ctx := t.Context()
 
-	_, err := ic.GetBackupStatus(ctx, "523607479")
-	require.ErrorIs(t, err, ErrNotFound)
+		_, err := ic.GetBackupStatus(ctx, "523607479")
+		require.ErrorIs(t, err, ErrNotFound)
+	})
 }
 
 func TestClient_AbortServerBackup(t *testing.T) {

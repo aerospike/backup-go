@@ -93,8 +93,6 @@ type stateInfo struct {
 	recordsStateChan chan<- models.PartitionFilterSerialized
 	// Number of writer.
 	n int
-	// lastSent is the last filter sent to recordsStateChan.
-	lastSent *models.PartitionFilterSerialized
 }
 
 func newStateInfo(recordsStateChan chan<- models.PartitionFilterSerialized, n int) *stateInfo {
@@ -134,12 +132,10 @@ func (w *tokenWriter) Write(v *models.Token) (int, error) {
 		return 0, fmt.Errorf("failed to encode token: %w", err)
 	}
 
-	// All records of a page share one filter, so it is enough to send it once per page.
-	if w.stateInfo != nil && v.Filter != nil && v.Filter != w.stateInfo.lastSent {
+	if w.stateInfo != nil && v.Filter != nil {
 		// Set a worker number.
 		v.Filter.N = w.stateInfo.n
 		w.stateInfo.recordsStateChan <- *v.Filter
-		w.stateInfo.lastSent = v.Filter
 	}
 
 	return w.output.Write(w.buf)

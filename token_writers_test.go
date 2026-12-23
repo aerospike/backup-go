@@ -169,35 +169,3 @@ func TestTokenStatsWriterWriterFailed(t *testing.T) {
 	_, err := writer.Write(models.NewSIndexToken(&models.SIndex{}, 0))
 	require.Error(t, err)
 }
-
-func TestTokenWriter_SendsStateOncePerPage(t *testing.T) {
-	t.Parallel()
-
-	const writerNumber = 3
-
-	// The buffer only makes the test independent of a receiver.
-	states := make(chan models.PartitionFilterSerialized, 10)
-	encoder := NewEncoder("test", false, false, models.SIndexInfo{})
-	w := newTokenWriter(encoder, nopWriteCloser{Writer: io.Discard}, slog.Default(), newStateInfo(states, writerNumber))
-
-	key, aErr := a.NewKey("test", "", "key")
-	require.NoError(t, aErr)
-
-	write := func(filter *models.PartitionFilterSerialized) {
-		_, err := w.Write(models.NewAerospikeRecordToken(&a.Record{Key: key}, filter))
-		require.NoError(t, err)
-	}
-
-	first, second := &models.PartitionFilterSerialized{Begin: 1}, &models.PartitionFilterSerialized{Begin: 2}
-	for _, filter := range []*models.PartitionFilterSerialized{first, first, first, second, second} {
-		write(filter)
-	}
-
-	require.Len(t, states, 2)
-
-	for _, begin := range []int{1, 2} {
-		state := <-states
-		require.Equal(t, begin, state.Begin)
-		require.Equal(t, writerNumber, state.N)
-	}
-}

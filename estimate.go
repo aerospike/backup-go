@@ -110,7 +110,7 @@ func getCompressRatio(policy *CompressionPolicy, samplesData []byte) (float64, e
 
 	wc := nopWriteCloser{Writer: &buf} // satisfies io.WriteCloser
 	// Create a compression writer similarly to the backup.
-	encodedWriter, err := newCompressionWriter(policy, wc)
+	encodedWriter, err := newCompressionWriter(policy, wc, 1)
 	if err != nil {
 		return 0, err
 	}

@@ -17,6 +17,7 @@ package compression
 import (
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/aerospike/backup-go/errclass"
 	"github.com/klauspost/compress/zstd"
@@ -31,7 +32,21 @@ type writer struct {
 // Every Write to it is compressed and passed to an inner writer.
 // On Close, both writers are closed.
 func NewWriter(w io.WriteCloser, level int) (io.WriteCloser, error) {
-	zstWriter, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)))
+	return NewParallelWriter(w, level, 1)
+}
+
+// NewParallelWriter is NewWriter for a writer that is one of several working in parallel.
+// Parallel is the number of writers used at the same time. When they are enough to load
+// all CPUs, each one compresses in the goroutine that calls Write: handing blocks over
+// to other goroutines costs CPU and memory, but can't make the compression faster.
+// The compressed data doesn't depend on it.
+func NewParallelWriter(w io.WriteCloser, level, parallel int) (io.WriteCloser, error) {
+	opts := []zstd.EOption{zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level))}
+	if parallel >= runtime.GOMAXPROCS(0) {
+		opts = append(opts, zstd.WithEncoderConcurrency(1))
+	}
+
+	zstWriter, err := zstd.NewWriter(w, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: failed to create zstd writer: %w", errclass.ErrInvalidConfig, err)
 	}

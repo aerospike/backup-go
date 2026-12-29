@@ -53,12 +53,11 @@ func (p *voidTimeSetter) Process(t *models.Token) (*models.Token, error) {
 	}
 
 	record := t.Record
-	now := p.getNow()
 
 	if record.Expiration == models.ExpirationNever {
 		record.VoidTime = models.VoidTimeNeverExpire
 	} else {
-		record.VoidTime = now.Seconds + int64(record.Expiration)
+		record.VoidTime = p.getNow().Seconds + int64(record.Expiration)
 	}
 
 	return t, nil

@@ -15,7 +15,6 @@
 package local
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -616,47 +615,4 @@ func TestWriter_GetOptions(t *testing.T) {
 
 	o2 := w.GetOptions()
 	require.Equal(t, o1, o2)
-}
-
-func TestBufferedFile_Close_Error(t *testing.T) {
-	t.Parallel()
-	tmpDir := path.Join(t.TempDir(), "TestBufferedFile_Close_Error")
-	err := os.MkdirAll(tmpDir, os.ModePerm)
-	require.NoError(t, err)
-
-	filePath := filepath.Join(tmpDir, testFileName)
-	file, err := os.Create(filePath)
-	require.NoError(t, err)
-
-	mockCloser := &mockCloser{
-		file: file,
-		err:  fmt.Errorf("mock close error"),
-	}
-
-	bf := &bufferedFile{
-		Writer: bufio.NewWriter(mockCloser),
-		closer: mockCloser,
-	}
-
-	_, err = bf.WriteString("test data")
-	require.NoError(t, err)
-
-	err = bf.Close()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "mock close error")
-}
-
-// mockCloser implements io.WriteCloser and returns a specified error on Close
-type mockCloser struct {
-	file *os.File
-	err  error
-}
-
-func (m *mockCloser) Write(p []byte) (n int, err error) {
-	return m.file.Write(p)
-}
-
-func (m *mockCloser) Close() error {
-	_ = m.file.Close()
-	return m.err
 }

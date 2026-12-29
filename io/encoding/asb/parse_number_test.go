@@ -17,37 +17,12 @@ package asb
 import (
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// ============================================================================
-// Original functions (kept for benchmark comparison)
-// ============================================================================
-
-func readIntegerOriginal(src *countingReader, delim byte) (int64, error) {
-	data, err := readUntil(src, delim)
-	if err != nil {
-		return 0, err
-	}
-
-	return strconv.ParseInt(data, 10, 64)
-}
-
-func readSizeOriginal(src *countingReader, delim byte) (uint32, error) {
-	data, err := readUntil(src, delim)
-	if err != nil {
-		return 0, err
-	}
-
-	num, err := strconv.ParseUint(data, 10, 32)
-
-	return uint32(num), err
-}
 
 // ============================================================================
 // Unit Tests for _readIntegerDirect
@@ -72,6 +47,13 @@ func TestReadSignedInt(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "positive one",
+			input:   "1\n",
+			delim:   '\n',
+			want:    1,
+			wantErr: false,
+		},
+		{
 			name:    "positive small int",
 			input:   "123\n",
 			delim:   '\n',
@@ -90,6 +72,13 @@ func TestReadSignedInt(t *testing.T) {
 			input:   "9223372036854775807\n",
 			delim:   '\n',
 			want:    math.MaxInt64,
+			wantErr: false,
+		},
+		{
+			name:    "negative one",
+			input:   "-1\n",
+			delim:   '\n',
+			want:    -1,
 			wantErr: false,
 		},
 		{
@@ -210,6 +199,13 @@ func TestReadUnsignedInt(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "one",
+			input:   "1\n",
+			delim:   '\n',
+			want:    1,
+			wantErr: false,
+		},
+		{
 			name:    "small size",
 			input:   "123\n",
 			delim:   '\n',
@@ -305,103 +301,10 @@ func TestReadUnsignedInt(t *testing.T) {
 }
 
 // ============================================================================
-// Equivalence Tests - ensure new functions match original behavior
+// Benchmarks
 // ============================================================================
 
-func TestIntegerParsingEquivalence(t *testing.T) {
-	t.Parallel()
-
-	testCases := []string{
-		"0\n",
-		"1\n",
-		"123\n",
-		"1234567890\n",
-		"9223372036854775807\n",
-		"-1\n",
-		"-123\n",
-		"-1234567890\n",
-		"-9223372036854775808\n",
-	}
-
-	for _, input := range testCases {
-		t.Run(input[:len(input)-1], func(t *testing.T) {
-			t.Parallel()
-
-			// Test original
-			reader1 := newCountingReader(strings.NewReader(input), "test")
-			orig, origErr := readIntegerOriginal(reader1, '\n')
-
-			// Test optimized
-			reader2 := newCountingReader(strings.NewReader(input), "test")
-			opt, optErr := readSignedInt(reader2, '\n')
-
-			assert.Equal(t, origErr != nil, optErr != nil, "error mismatch: original=%v, optimized=%v", origErr, optErr)
-			assert.Equal(t, orig, opt, "value mismatch")
-		})
-	}
-}
-
-func TestSizeParsingEquivalence(t *testing.T) {
-	t.Parallel()
-
-	testCases := []string{
-		"0\n",
-		"1\n",
-		"123\n",
-		"1234567890\n",
-		"4294967295\n",
-	}
-
-	for _, input := range testCases {
-		t.Run(input[:len(input)-1], func(t *testing.T) {
-			t.Parallel()
-
-			// Test original
-			reader1 := newCountingReader(strings.NewReader(input), "test")
-			orig, origErr := readSizeOriginal(reader1, '\n')
-
-			// Test optimized
-			reader2 := newCountingReader(strings.NewReader(input), "test")
-			opt, optErr := readUnsignedInt(reader2, '\n')
-
-			assert.Equal(t, origErr != nil, optErr != nil, "error mismatch: original=%v, optimized=%v", origErr, optErr)
-			assert.Equal(t, orig, opt, "value mismatch")
-		})
-	}
-}
-
-// ============================================================================
-// Side-by-Side Benchmarks
-// ============================================================================
-
-func BenchmarkIntegerParsing_Original(b *testing.B) {
-	inputs := []struct {
-		name  string
-		value string
-	}{
-		{"Small", "123\n"},
-		{"Medium", "1234567890\n"},
-		{"Large", "9223372036854775807\n"},
-		{"Negative", "-9223372036854775808\n"},
-	}
-
-	for _, input := range inputs {
-		b.Run(input.name, func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-
-			for i := 0; i < b.N; i++ {
-				reader := newCountingReader(strings.NewReader(input.value), "test")
-				_, err := readIntegerOriginal(reader, '\n')
-				if err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkIntegerParsing_Optimized(b *testing.B) {
+func BenchmarkIntegerParsing(b *testing.B) {
 	inputs := []struct {
 		name  string
 		value string
@@ -428,33 +331,7 @@ func BenchmarkIntegerParsing_Optimized(b *testing.B) {
 	}
 }
 
-func BenchmarkSizeParsing_Original(b *testing.B) {
-	inputs := []struct {
-		name  string
-		value string
-	}{
-		{"Small", "123\n"},
-		{"Medium", "1234567\n"},
-		{"Large", "4294967295\n"},
-	}
-
-	for _, input := range inputs {
-		b.Run(input.name, func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-
-			for i := 0; i < b.N; i++ {
-				reader := newCountingReader(strings.NewReader(input.value), "test")
-				_, err := readSizeOriginal(reader, '\n')
-				if err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkSizeParsing_Optimized(b *testing.B) {
+func BenchmarkSizeParsing(b *testing.B) {
 	inputs := []struct {
 		name  string
 		value string

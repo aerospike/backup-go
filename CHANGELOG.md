@@ -11,6 +11,8 @@ request links for the full detail of any change.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 The server-integrated backup and restore info commands are aligned with the server
 specification of the `backup*` and `restore*` commands. The feature is a server preview and
 unreleased, so its API changes without a deprecation period. (BKRS-494)
@@ -1192,7 +1194,8 @@ repository alongside the library.
 
 Initial release.
 
-[Unreleased]: https://github.com/aerospike/backup-go/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/aerospike/backup-go/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/aerospike/backup-go/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/aerospike/backup-go/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/aerospike/backup-go/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/aerospike/backup-go/compare/v0.11.0...v0.11.1

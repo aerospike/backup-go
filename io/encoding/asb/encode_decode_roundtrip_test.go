@@ -70,6 +70,15 @@ func roundTripCases() []roundTripCase {
 			ParticleType: particleType.LIST,
 			Data:         []byte("raw-list-bytes"),
 		},
+		// serialized Java object header: the particle type must survive a backup and restore
+		"java_blob_bin": &a.RawBlobValue{
+			ParticleType: particleTypeJavaBlob,
+			Data:         []byte{0xAC, 0xED, 0x00, 0x05, 0x74, 0x00, 0x02, 'h', 'i'},
+		},
+		"csharp_blob_bin": &a.RawBlobValue{ParticleType: particleTypeCSharpBlob, Data: []byte("csharp-bytes")},
+		"python_blob_bin": &a.RawBlobValue{ParticleType: particleTypePythonBlob, Data: []byte("python-bytes")},
+		"ruby_blob_bin":   &a.RawBlobValue{ParticleType: particleTypeRubyBlob, Data: []byte("ruby-bytes")},
+		"erlang_blob_bin": &a.RawBlobValue{ParticleType: particleTypeErlangBlob, Data: []byte("erlang-bytes")},
 	}
 	maps.Copy(allTypesBins, vectorBins)
 
@@ -90,6 +99,11 @@ func roundTripCases() []roundTripCase {
 		{
 			name:    "all_types_standard",
 			compact: false,
+			record:  roundTripRecord(stringKey, allTypesBins, 42, 1712345678),
+		},
+		{
+			name:    "all_types_compact",
+			compact: true,
 			record:  roundTripRecord(stringKey, allTypesBins, 42, 1712345678),
 		},
 		{

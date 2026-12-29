@@ -399,22 +399,32 @@ func (e *Encoder) appendRawBlobBin(
 		return dst, fmt.Errorf("%w: raw blob bin %q is nil", errclass.ErrCorruptData, name)
 	}
 
+	var prefix, compactPrefix []byte
+
 	switch value.ParticleType {
 	case particleType.MAP:
-		if e.config.Compact {
-			return appendRawBin(dst, binMapTypeCompactPrefix, name, value.Data, number), nil
-		}
-
-		return appendBase64Bin(dst, binMapTypePrefix, name, value.Data, number), nil
+		prefix, compactPrefix = binMapTypePrefix, binMapTypeCompactPrefix
 	case particleType.LIST:
-		if e.config.Compact {
-			return appendRawBin(dst, binListTypeCompactPrefix, name, value.Data, number), nil
-		}
-
-		return appendBase64Bin(dst, binListTypePrefix, name, value.Data, number), nil
+		prefix, compactPrefix = binListTypePrefix, binListTypeCompactPrefix
+	case particleTypeJavaBlob:
+		prefix, compactPrefix = binJavaTypePrefix, binJavaTypeCompactPrefix
+	case particleTypeCSharpBlob:
+		prefix, compactPrefix = binCSharpTypePrefix, binCSharpTypeCompactPrefix
+	case particleTypePythonBlob:
+		prefix, compactPrefix = binPythonTypePrefix, binPythonTypeCompactPrefix
+	case particleTypeRubyBlob:
+		prefix, compactPrefix = binRubyTypePrefix, binRubyTypeCompactPrefix
+	case particleTypeErlangBlob:
+		prefix, compactPrefix = binErlangTypePrefix, binErlangTypeCompactPrefix
 	default:
 		return dst, fmt.Errorf("%w: invalid raw blob bin particle type: %v", errclass.ErrUnsupported, value.ParticleType)
 	}
+
+	if e.config.Compact {
+		return appendRawBin(dst, compactPrefix, name, value.Data, number), nil
+	}
+
+	return appendBase64Bin(dst, prefix, name, value.Data, number), nil
 }
 
 func appendBinName(dst, prefix []byte, name string, suffix byte) []byte {

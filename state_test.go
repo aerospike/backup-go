@@ -22,7 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	a "github.com/aerospike/aerospike-client-go/v8"
 	"github.com/aerospike/backup-go/io/encoding/asb"
@@ -43,71 +43,74 @@ func TestState(t *testing.T) {
 	testDir := t.TempDir()
 	tempFile := filepath.Join(testDir, testStateFile)
 
-	testFilters := []*a.PartitionFilter{
-		NewPartitionFilterByID(1),
-		NewPartitionFilterByID(2),
-	}
+	synctest.Test(t, func(t *testing.T) {
+		testFilters := []*a.PartitionFilter{
+			NewPartitionFilterByID(1),
+			NewPartitionFilterByID(2),
+		}
 
-	ctx := t.Context()
+		ctx := t.Context()
 
-	cfg := NewDefaultBackupConfig()
-	cfg.StateFile = tempFile
-	cfg.PageSize = 100000
-	cfg.PartitionFilters = testFilters
+		cfg := NewDefaultBackupConfig()
+		cfg.StateFile = tempFile
+		cfg.PageSize = 100000
+		cfg.PartitionFilters = testFilters
 
-	reader, err := local.NewReader(
-		ctx,
-		options.WithDir(testDir),
-		options.WithSkipDirCheck(),
-	)
-	require.NoError(t, err)
-
-	writer, err := local.NewWriter(
-		ctx,
-		options.WithValidator(asb.NewValidator()),
-		options.WithSkipDirCheck(),
-		options.WithDir(testDir),
-	)
-	require.NoError(t, err)
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-	// Check init.
-	state, err := NewState(ctx, cfg, reader, writer, logger)
-	require.NotNil(t, state)
-	require.NoError(t, err)
-
-	err = state.initState(testFilters)
-	require.NoError(t, err)
-
-	state.Counter = 1
-	suf := state.getFileSuffix()
-	require.Equal(t, "(1)", suf)
-
-	// Check empty condition.
-	state.RecordsStateChan <- models.PartitionFilterSerialized{}
-	for i := range testFilters {
-		pfs, err := models.NewPartitionFilterSerialized(testFilters[i])
+		reader, err := local.NewReader(
+			ctx,
+			options.WithDir(testDir),
+			options.WithSkipDirCheck(),
+		)
 		require.NoError(t, err)
-		state.RecordsStateChan <- pfs
-	}
 
-	// Create a state file.
-	state.SaveCommandChan <- 1
-	time.Sleep(1 * time.Second)
+		writer, err := local.NewWriter(
+			ctx,
+			options.WithValidator(asb.NewValidator()),
+			options.WithSkipDirCheck(),
+			options.WithDir(testDir),
+		)
+		require.NoError(t, err)
 
-	// Check that file exists.
-	_, err = os.Stat(tempFile)
-	require.NoError(t, err)
+		logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
-	// Check restore.
-	newCtx := t.Context()
-	cfg.Continue = true
-	newState, err := NewState(newCtx, cfg, reader, writer, logger)
-	require.NoError(t, err)
-	newPf, err := newState.loadPartitionFilters()
-	require.NoError(t, err)
-	require.Len(t, newPf, len(testFilters))
+		// Check init.
+		state, err := NewState(ctx, cfg, reader, writer, logger)
+		require.NotNil(t, state)
+		require.NoError(t, err)
+
+		err = state.initState(testFilters)
+		require.NoError(t, err)
+
+		state.Counter = 1
+		suf := state.getFileSuffix()
+		require.Equal(t, "(1)", suf)
+
+		// Check empty condition.
+		state.RecordsStateChan <- models.PartitionFilterSerialized{}
+		for i := range testFilters {
+			pfs, err := models.NewPartitionFilterSerialized(testFilters[i])
+			require.NoError(t, err)
+			state.RecordsStateChan <- pfs
+		}
+
+		// Create a state file.
+		state.SaveCommandChan <- 1
+		// The state has been written once its goroutines are idle again.
+		synctest.Wait()
+
+		// Check that file exists.
+		_, err = os.Stat(tempFile)
+		require.NoError(t, err)
+
+		// Check restore.
+		newCtx := t.Context()
+		cfg.Continue = true
+		newState, err := NewState(newCtx, cfg, reader, writer, logger)
+		require.NoError(t, err)
+		newPf, err := newState.loadPartitionFilters()
+		require.NoError(t, err)
+		require.Len(t, newPf, len(testFilters))
+	})
 }
 
 func TestNewStateFromFile_TamperedState(t *testing.T) {

@@ -17,6 +17,7 @@ package bandwidth
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,13 +31,17 @@ func TestBucket_WaitBig(t *testing.T) {
 		limit = 100
 	)
 
-	l, err := NewBucket(limit, time.Second)
-	require.NoError(t, err)
-	tn := time.Now()
-	l.Wait(limit * rate)
-	ts := time.Since(tn)
+	synctest.Test(t, func(t *testing.T) {
+		l, err := NewBucket(limit, time.Second)
+		require.NoError(t, err)
 
-	require.InDelta(t, float64(rate), ts.Seconds(), 1)
+		start := time.Now()
+
+		l.Wait(limit * rate)
+
+		// The bucket starts full, so the first limit tokens don't wait.
+		require.Equal(t, (rate-1)*time.Second, time.Since(start))
+	})
 }
 
 func TestBucket_WaitSmall(t *testing.T) {
@@ -47,19 +52,23 @@ func TestBucket_WaitSmall(t *testing.T) {
 		limit = 100
 	)
 
-	l, err := NewBucket(limit, time.Second)
-	require.NoError(t, err)
-	tn := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		l, err := NewBucket(limit, time.Second)
+		require.NoError(t, err)
 
-	for range 15 {
-		l.Wait(limit * rate)
-	}
+		start := time.Now()
 
-	ts := time.Since(tn)
+		for range 15 {
+			l.Wait(limit * rate)
+		}
 
-	require.InDelta(t, 3, ts.Seconds(), 1)
+		// 300 tokens are taken, and the first 100 of them don't wait.
+		require.Equal(t, 2*time.Second, time.Since(start))
+	})
 }
 
+// TestBucket_WaitAsync runs in real time. Wait sleeps while it holds the mutex of the bucket,
+// and a goroutine blocked on a mutex keeps the fake clock of a synctest bubble from advancing.
 func TestBucket_WaitAsync(t *testing.T) {
 	t.Parallel()
 

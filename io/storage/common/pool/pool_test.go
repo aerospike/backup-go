@@ -17,6 +17,7 @@ package pool
 import (
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -27,16 +28,29 @@ const defaultPoolSize = 3
 
 func TestPool_Wait(t *testing.T) {
 	t.Parallel()
-	gPool := NewPool(defaultPoolSize)
-	for i := range 10 {
-		taskID := i
-		gPool.Submit(func() {
-			t.Logf("working on task %d\n", taskID)
-			time.Sleep(1 * time.Second)
-		})
-	}
-	gPool.Wait()
-	t.Log("done")
+
+	const (
+		tasks    = 10
+		taskTime = 1 * time.Second
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		gPool := NewPool(defaultPoolSize)
+		start := time.Now()
+
+		var completed atomic.Int32
+		for range tasks {
+			gPool.Submit(func() {
+				time.Sleep(taskTime)
+				completed.Add(1)
+			})
+		}
+		gPool.Wait()
+
+		assert.Equal(t, int32(tasks), completed.Load(), "Wait should return after all tasks")
+		// Three workers need four rounds for ten tasks.
+		assert.Equal(t, 4*taskTime, time.Since(start), "tasks should run in parallel up to the pool size")
+	})
 }
 
 func TestPool_Submit_NilPool(t *testing.T) {
